@@ -55,6 +55,52 @@ function num(value: string | number): number {
   return typeof value === "number" ? value : Number(value);
 }
 
+export function mapKlineRow(row: unknown[]): Candle {
+  if (!Array.isArray(row) || row.length < 6) {
+    throw new MarketDataError("Unexpected kline row from Binance.");
+  }
+  return {
+    time: Math.floor(num(row[0] as number) / 1000),
+    open: num(row[1] as string),
+    high: num(row[2] as string),
+    low: num(row[3] as string),
+    close: num(row[4] as string),
+    volume: num(row[5] as string),
+  };
+}
+
+export interface BinanceKlineEvent {
+  e?: string;
+  s?: string;
+  k?: {
+    t: number;
+    o: string;
+    h: string;
+    l: string;
+    c: string;
+    v: string;
+    i?: string;
+    x?: boolean;
+  };
+}
+
+export function mapKlineEvent(event: BinanceKlineEvent): Candle | null {
+  const kline = event.k;
+  if (!kline) return null;
+  return {
+    time: Math.floor(kline.t / 1000),
+    open: num(kline.o),
+    high: num(kline.h),
+    low: num(kline.l),
+    close: num(kline.c),
+    volume: num(kline.v),
+  };
+}
+
+export function intervalFor(timeframe: Timeframe): string {
+  return INTERVAL[timeframe];
+}
+
 export async function fetchKlines(
   symbol: string,
   timeframe: Timeframe,
@@ -66,14 +112,7 @@ export async function fetchKlines(
     limit: String(limit),
   });
 
-  return rows.map((row) => ({
-    time: Math.floor(num(row[0] as number) / 1000),
-    open: num(row[1] as string),
-    high: num(row[2] as string),
-    low: num(row[3] as string),
-    close: num(row[4] as string),
-    volume: num(row[5] as string),
-  }));
+  return rows.map(mapKlineRow);
 }
 
 interface ExchangeInfoResponse {

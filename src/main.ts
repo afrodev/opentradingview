@@ -7,9 +7,19 @@ import {
   fetchTickers24h,
   searchSymbols,
 } from "./data/binance";
+import { KlineStream } from "./data/stream";
+import { loadDrawings, saveDrawings } from "./drawings";
 import { formatPct, formatPrice, formatVolume, splitSymbol } from "./format";
-import type { IndicatorToggles, SymbolInfo, Ticker24h, Timeframe } from "./types";
+import type {
+  DrawMode,
+  FeedStatus,
+  IndicatorToggles,
+  SymbolInfo,
+  Ticker24h,
+  Timeframe,
+} from "./types";
 import { TIMEFRAMES } from "./types";
+import { chartSearch, parseChartQuery } from "./url";
 import {
   addToWatchlist,
   loadWatchlist,
@@ -32,6 +42,8 @@ function loadIndicators(): IndicatorToggles {
     ema12: false,
     ema26: false,
     rsi14: true,
+    macd: false,
+    bb: false,
   };
   try {
     const raw = localStorage.getItem(INDICATORS_KEY);
@@ -40,6 +52,14 @@ function loadIndicators(): IndicatorToggles {
   } catch {
     return fallback;
   }
+}
+
+function initialSymbol(): string {
+  return parseChartQuery(window.location.search).symbol || localStorage.getItem(LAST_SYMBOL_KEY) || "BTCUSDT";
+}
+
+function initialTimeframe(): Timeframe {
+  return parseChartQuery(window.location.search).timeframe || loadTimeframe();
 }
 
 const app = document.querySelector<HTMLDivElement>("#app");
@@ -58,6 +78,7 @@ app.innerHTML = `
       </div>
       <div class="tf-group" id="timeframes"></div>
       <div class="ind-group" id="indicators"></div>
+      <div class="draw-group" id="drawings"></div>
       <button class="ghost" id="add-watch" type="button">Add to watchlist</button>
     </header>
     <div class="workspace">
@@ -76,6 +97,7 @@ app.innerHTML = `
             <div class="meta" id="quote-change">—</div>
             <div class="meta" id="quote-range">H — · L —</div>
             <div class="meta" id="quote-vol">Vol —</div>
+            <div class="feed" id="feed-status">Connecting…</div>
           </div>
           <div id="error" class="error-banner" hidden></div>
         </div>
@@ -93,14 +115,16 @@ const searchInput = document.querySelector<HTMLInputElement>("#search")!;
 const searchResults = document.querySelector<HTMLDivElement>("#search-results")!;
 const timeframeBar = document.querySelector<HTMLDivElement>("#timeframes")!;
 const indicatorBar = document.querySelector<HTMLDivElement>("#indicators")!;
+const drawingBar = document.querySelector<HTMLDivElement>("#drawings")!;
 const watchlistEl = document.querySelector<HTMLDivElement>("#watchlist")!;
 const watchCount = document.querySelector<HTMLSpanElement>("#watch-count")!;
 const chartEl = document.querySelector<HTMLDivElement>("#chart")!;
 const errorEl = document.querySelector<HTMLDivElement>("#error")!;
 const addWatchBtn = document.querySelector<HTMLButtonElement>("#add-watch")!;
+const feedStatusEl = document.querySelector<HTMLDivElement>("#feed-status")!;
 
-let symbol = localStorage.getItem(LAST_SYMBOL_KEY) || "BTCUSDT";
-let timeframe = loadTimeframe();
+let symbol = initialSymbol();
+let timeframe = initialTimeframe();
 let indicators = loadIndicators();
 let watchlist = loadWatchlist();
 let symbols: SymbolInfo[] = [];
@@ -108,6 +132,9 @@ let tickers = new Map<string, Ticker24h>();
 let chartView: ChartView | null = null;
 let loadSeq = 0;
 let searchIndex = 0;
+let drawMode: DrawMode = "none";
+let feedStatus: FeedStatus = "connecting";
+const stream = new KlineStream();
 
 function showError(message: string | null): void {
   if (!message) {
@@ -117,6 +144,21 @@ function showError(message: string | null): void {
   }
   errorEl.hidden = false;
   errorEl.textContent = message;
+}
+
+function syncUrl(): void {
+  const next = `${window.location.pathname}${chartSearch(symbol, timeframe)}${window.location.hash}`;
+  window.history.replaceState(null, "", next);
+}
+
+function renderFeedStatus(): void {
+  const labels: Record<FeedStatus, string> = {
+    connecting: "Connecting…",
+    live: "Live",
+    polling: "Polling",
+  };
+  feedStatusEl.textContent = labels[feedStatus];
+  feedStatusEl.dataset.status = feedStatus;
 }
 
 function renderTimeframes(): void {
@@ -133,6 +175,8 @@ function renderIndicators(): void {
     ["ema12", "EMA 12"],
     ["ema26", "EMA 26"],
     ["rsi14", "RSI 14"],
+    ["macd", "MACD"],
+    ["bb", "BB"],
   ];
   indicatorBar.innerHTML = items
     .map(
@@ -140,6 +184,14 @@ function renderIndicators(): void {
         `<button type="button" data-ind="${key}" class="${indicators[key] ? "active" : ""}">${label}</button>`,
     )
     .join("");
+}
+
+function renderDrawingsBar(): void {
+  drawingBar.innerHTML = `
+    <button type="button" data-draw="hline" class="${drawMode === "hline" ? "active" : ""}">H-Line</button>
+    <button type="button" data-draw="trend" class="${drawMode === "trend" ? "active" : ""}">Trend</button>
+    <button type="button" data-draw="clear">Clear</button>
+  `;
 }
 
 function renderWatchlist(): void {
@@ -206,6 +258,15 @@ function renderSearch(query: string): void {
     .join("");
 }
 
+function applyLiveCandle(close: number): void {
+  const current = tickers.get(symbol);
+  if (!current) return;
+  const next = { ...current, lastPrice: close };
+  tickers.set(symbol, next);
+  renderQuote(next);
+  renderWatchlist();
+}
+
 async function refreshWatchTickers(): Promise<void> {
   try {
     const rows = await fetchTickers24h(watchlist);
@@ -218,13 +279,28 @@ async function refreshWatchTickers(): Promise<void> {
   }
 }
 
+function startStream(): void {
+  stream.start(symbol, timeframe, {
+    onStatus: (status) => {
+      feedStatus = status;
+      renderFeedStatus();
+    },
+    onCandle: (candle) => {
+      chartView?.updateCandle(candle);
+      applyLiveCandle(candle.close);
+    },
+  });
+}
+
 async function loadChart(fit = true): Promise<void> {
   const seq = ++loadSeq;
   showError(null);
   localStorage.setItem(LAST_SYMBOL_KEY, symbol);
   localStorage.setItem(LAST_TF_KEY, timeframe);
+  syncUrl();
   renderWatchlist();
   renderTimeframes();
+  chartView?.setDrawings(loadDrawings(symbol));
 
   try {
     const [candles, ticker] = await Promise.all([
@@ -244,10 +320,13 @@ async function loadChart(fit = true): Promise<void> {
     } else {
       renderQuote(null);
     }
+    startStream();
   } catch (error) {
     if (seq !== loadSeq) return;
     const message = error instanceof Error ? error.message : "Failed to load chart data.";
     showError(message);
+    feedStatus = "polling";
+    renderFeedStatus();
   }
 }
 
@@ -260,10 +339,15 @@ function selectSymbol(next: string): void {
 
 chartView = new ChartView(chartEl);
 chartView.setToggles(indicators);
+chartView.setDrawings(loadDrawings(symbol));
+chartView.onDrawingsChange((drawings) => saveDrawings(symbol, drawings));
 renderTimeframes();
 renderIndicators();
+renderDrawingsBar();
 renderWatchlist();
 renderQuote(null);
+renderFeedStatus();
+syncUrl();
 
 timeframeBar.addEventListener("click", (event) => {
   const button = (event.target as HTMLElement).closest("button[data-tf]");
@@ -280,6 +364,20 @@ indicatorBar.addEventListener("click", (event) => {
   localStorage.setItem(INDICATORS_KEY, JSON.stringify(indicators));
   chartView?.setToggles(indicators);
   renderIndicators();
+});
+
+drawingBar.addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest("button[data-draw]");
+  if (!button) return;
+  const action = button.getAttribute("data-draw");
+  if (action === "clear") {
+    chartView?.clearDrawings();
+    return;
+  }
+  const next = action as DrawMode;
+  drawMode = drawMode === next ? "none" : next;
+  chartView?.setDrawMode(drawMode);
+  renderDrawingsBar();
 });
 
 watchlistEl.addEventListener("click", (event) => {
@@ -350,6 +448,18 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     searchInput.focus();
   }
+  if (event.key === "Escape" && drawMode !== "none") {
+    drawMode = "none";
+    chartView?.setDrawMode("none");
+    renderDrawingsBar();
+  }
+});
+
+window.addEventListener("popstate", () => {
+  const query = parseChartQuery(window.location.search);
+  if (query.symbol) symbol = query.symbol;
+  if (query.timeframe) timeframe = query.timeframe;
+  void loadChart();
 });
 
 async function boot(): Promise<void> {
@@ -365,6 +475,6 @@ async function boot(): Promise<void> {
 void boot();
 
 window.setInterval(() => {
-  void loadChart(false);
+  if (feedStatus !== "live") void loadChart(false);
   void refreshWatchTickers();
 }, 30_000);
