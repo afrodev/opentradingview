@@ -59,7 +59,7 @@ Notes:
 
 ## Hosting
 
-The app is a static Vite build. The fastest free path is GitHub Pages. Exact steps are in [docs/HOSTING.md](docs/HOSTING.md).
+The app is a static Vite build. The fastest free path is GitHub Pages. Exact steps are in [docs/HOSTING.md](docs/HOSTING.md). The repo owner still needs to enable Pages once; the v1 deploy workflow is already on `main`.
 
 ## Architecture
 

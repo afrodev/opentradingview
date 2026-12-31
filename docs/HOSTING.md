@@ -32,7 +32,12 @@ gh api -X PUT repos/afrodev/opentradingview/pages -f build_type=workflow
 
 ### What this project already did
 
-The Pages workflow is committed. Enabling Pages is a repository setting. If the agent that built v1 could turn it on with the credentials it had, the live URL is reported in that agent’s summary. If not, enabling Pages is a **Human task**.
+The Pages workflow is committed and the production build on `main` succeeded. Enabling Pages from this agent’s GitHub App token failed:
+
+- `POST /repos/afrodev/opentradingview/pages` → **403** `Resource not accessible by integration`
+- Deploy job → **404** `Ensure GitHub Pages has been enabled`
+
+Turn Pages on with the steps above, then re-run **Deploy GitHub Pages**. Until that happens, there is no live URL. Enabling Pages is a **Human task**.
 
 ## Cloudflare Pages (also free)
 

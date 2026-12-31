@@ -7,7 +7,7 @@ v1 is a usable static crypto chart. The items below are what is left.
 These need the repo owner (accounts, keys, domain, review, merge, publishing).
 
 1. **Review Binance market-data terms** before treating a public deployment as production, especially if the site will carry ads, donations, or paid features. Public display of exchange data can need a separate licence. Contact path noted by Binance staff: `data.licensing@binance.com`.
-2. **Confirm GitHub Pages** is enabled for `afrodev/opentradingview` (Settings → Pages → GitHub Actions) if the first deploy did not go live. The workflow is already in `.github/workflows/pages.yml`.
+2. **Enable GitHub Pages** for `afrodev/opentradingview`: Settings → Pages → Source: GitHub Actions. The v1 agent could not do this (`403 Resource not accessible by integration`). After enabling, re-run the **Deploy GitHub Pages** workflow. Expected URL: `https://afrodev.github.io/opentradingview/`.
 3. **Custom domain** (optional): buy/configure DNS and set it in GitHub Pages. Not required for v1.
 4. **Optional API keys later**: a CoinGecko Demo key, or a stock-data key, if v2 adds those sources. Put secrets in the host’s env (GitHub Actions / Cloudflare Pages), never in the static bundle unless the key is designed to be public.
 5. **Review and merge** follow-up pull requests.
