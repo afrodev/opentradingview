@@ -1,0 +1,11 @@
+OpenTradingView
+Copyright (c) 2026 OpenTradingView contributors
+SPDX-License-Identifier: MIT
+
+This product includes TradingView Lightweight Charts
+https://github.com/tradingview/lightweight-charts
+Copyright (c) TradingView, Inc.
+Licensed under the Apache License, Version 2.0
+
+Market data is fetched at runtime from Binance public market-data endpoints.
+That data is not covered by this project's MIT license.

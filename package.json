@@ -1,0 +1,21 @@
+{
+  "name": "opentradingview",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Open-source charting app with candlesticks, volume, and common indicators.",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "lightweight-charts": "^5.4.0"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}
