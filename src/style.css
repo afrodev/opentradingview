@@ -117,7 +117,8 @@ input {
 }
 
 .tf-group,
-.ind-group {
+.ind-group,
+.draw-group {
   display: flex;
   gap: 4px;
   flex-wrap: wrap;
@@ -125,6 +126,7 @@ input {
 
 .tf-group button,
 .ind-group button,
+.draw-group button,
 .ghost {
   background: var(--panel-2);
   color: var(--muted);
@@ -135,10 +137,26 @@ input {
 }
 
 .tf-group button.active,
-.ind-group button.active {
+.ind-group button.active,
+.draw-group button.active {
   color: #111;
   background: var(--accent);
   border-color: var(--accent);
+}
+
+.feed {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.feed[data-status="live"] {
+  color: var(--up);
+}
+
+.feed[data-status="polling"] {
+  color: var(--accent);
 }
 
 .workspace {
