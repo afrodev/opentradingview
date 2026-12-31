@@ -1,6 +1,10 @@
 # Hosting
 
-OpenTradingView v1 is a static site. Host the `dist/` folder. Do not use a paid server for this.
+Hosting is parked. The current app is a localhost server plus the chart UI. Use `npm run dev` or `npm start` on your machine.
+
+The notes below are the older static-site path. A static host cannot keep the local bar store or run Vision downloads.
+
+OpenTradingView v1 was a static site. Host the `dist/` folder. Do not use a paid server for this.
 
 **Recommended path: GitHub Pages (free).** The repo already includes `.github/workflows/pages.yml`, which builds on every push to `main` and publishes `dist/`.
 

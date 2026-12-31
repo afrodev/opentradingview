@@ -7,7 +7,18 @@ import {
   fetchTickers24h,
   searchSymbols,
 } from "./data/binance";
+import {
+  downloadHistory,
+  fetchConfig,
+  fetchLocalBars,
+  fetchPaper,
+  importHistory,
+  placePaperOrder,
+  runBacktest,
+  updateHistory,
+} from "./data/local";
 import { KlineStream } from "./data/stream";
+import type { PaperAccount } from "./paper";
 import { loadDrawings, saveDrawings } from "./drawings";
 import { formatPct, formatPrice, formatVolume, splitSymbol } from "./format";
 import type {
@@ -70,10 +81,10 @@ app.innerHTML = `
     <header class="topbar">
       <div class="brand">
         <strong>OpenTradingView</strong>
-        <span>Open-source crypto charts</span>
+        <span>Localhost charts and backtests</span>
       </div>
       <div class="search-wrap">
-        <input id="search" type="search" placeholder="Search symbol, e.g. BTC or ETHUSDT" autocomplete="off" />
+        <input id="search" type="search" placeholder="Search crypto, or NQ / AAPL later" autocomplete="off" />
         <div id="search-results" class="search-results" hidden></div>
       </div>
       <div class="tf-group" id="timeframes"></div>
@@ -104,9 +115,39 @@ app.innerHTML = `
         <div id="chart"></div>
       </section>
     </div>
+    <section class="dock">
+      <div class="dock-card">
+        <h2>Local history</h2>
+        <p id="store-status">No local bars loaded yet.</p>
+        <div class="dock-actions">
+          <button type="button" id="download-history">Download Binance Vision</button>
+          <button type="button" id="update-history">Update recent klines</button>
+          <label class="file-btn">Import CSV/zip<input id="import-file" type="file" accept=".csv,.zip,text/csv,application/zip" /></label>
+        </div>
+      </div>
+      <div class="dock-card">
+        <h2>Paper trading</h2>
+        <p id="paper-status">Cash —</p>
+        <div class="dock-actions">
+          <input id="paper-qty" type="number" min="0" step="any" value="0.01" />
+          <button type="button" id="paper-buy">Buy</button>
+          <button type="button" id="paper-sell">Sell</button>
+        </div>
+        <div id="paper-blotter" class="blotter"></div>
+      </div>
+      <div class="dock-card">
+        <h2>Backtest</h2>
+        <p>SMA 20/50 cross. Signal on close, fill on the next open. Long only.</p>
+        <div class="dock-actions">
+          <button type="button" id="run-backtest">Run backtest</button>
+        </div>
+        <p id="backtest-status">Needs local bars.</p>
+        <div id="backtest-trades" class="blotter"></div>
+      </div>
+    </section>
     <footer class="status">
-      <span>Market data: Binance public spot API. No account or key. Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts</a>.</span>
-      <span>Not affiliated with TradingView or Binance. Data may be delayed or incomplete.</span>
+      <span>Localhost only. Crypto history from Binance Vision and public klines. Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts</a>.</span>
+      <span>Stocks and NQ stay empty until Alpaca and Massive keys exist on the server. Not affiliated with TradingView or Binance.</span>
     </footer>
   </div>
 `;
@@ -122,6 +163,13 @@ const chartEl = document.querySelector<HTMLDivElement>("#chart")!;
 const errorEl = document.querySelector<HTMLDivElement>("#error")!;
 const addWatchBtn = document.querySelector<HTMLButtonElement>("#add-watch")!;
 const feedStatusEl = document.querySelector<HTMLDivElement>("#feed-status")!;
+const storeStatusEl = document.querySelector<HTMLParagraphElement>("#store-status")!;
+const paperStatusEl = document.querySelector<HTMLParagraphElement>("#paper-status")!;
+const paperBlotterEl = document.querySelector<HTMLDivElement>("#paper-blotter")!;
+const paperQtyEl = document.querySelector<HTMLInputElement>("#paper-qty")!;
+const backtestStatusEl = document.querySelector<HTMLParagraphElement>("#backtest-status")!;
+const backtestTradesEl = document.querySelector<HTMLDivElement>("#backtest-trades")!;
+const importFileEl = document.querySelector<HTMLInputElement>("#import-file")!;
 
 let symbol = initialSymbol();
 let timeframe = initialTimeframe();
@@ -134,6 +182,7 @@ let loadSeq = 0;
 let searchIndex = 0;
 let drawMode: DrawMode = "none";
 let feedStatus: FeedStatus = "connecting";
+let keyFlags = { stocksReady: false, futuresReady: false };
 const stream = new KlineStream();
 
 function showError(message: string | null): void {
@@ -190,6 +239,7 @@ function renderDrawingsBar(): void {
   drawingBar.innerHTML = `
     <button type="button" data-draw="hline" class="${drawMode === "hline" ? "active" : ""}">H-Line</button>
     <button type="button" data-draw="trend" class="${drawMode === "trend" ? "active" : ""}">Trend</button>
+    <button type="button" data-draw="rect" class="${drawMode === "rect" ? "active" : ""}">Rect</button>
     <button type="button" data-draw="clear">Clear</button>
   `;
 }
@@ -237,25 +287,49 @@ function renderQuote(ticker: Ticker24h | null): void {
   volEl.textContent = `Vol ${formatVolume(ticker.volume)} ${base}`;
 }
 
+function blockedSearchRows(query: string): string {
+  const q = query.trim().toUpperCase();
+  const wantsFutures = !q || q.includes("NQ") || q.includes("ES") || q.includes("FUT");
+  const wantsStocks = !q || /^[A-Z.]{1,5}$/.test(q);
+  const rows: string[] = [];
+  if (wantsFutures) {
+    rows.push(
+      `<button type="button" disabled class="blocked"><span>NQ and CME futures</span><span>${
+        keyFlags.futuresReady ? "Massive key found; futures data is not wired yet" : "Needs a Massive key later"
+      }</span></button>`,
+    );
+  }
+  if (wantsStocks) {
+    rows.push(
+      `<button type="button" disabled class="blocked"><span>US stocks</span><span>${
+        keyFlags.stocksReady ? "Alpaca key found; stock data is not wired yet" : "Needs an Alpaca key later"
+      }</span></button>`,
+    );
+  }
+  return rows.join("");
+}
+
 function renderSearch(query: string): void {
   const matches = searchSymbols(symbols, query);
-  if (!matches.length) {
+  const blocked = blockedSearchRows(query);
+  if (!matches.length && !blocked) {
     searchResults.hidden = true;
     searchResults.innerHTML = "";
     return;
   }
-  searchIndex = Math.min(searchIndex, matches.length - 1);
+  searchIndex = Math.min(searchIndex, Math.max(matches.length - 1, 0));
   searchResults.hidden = false;
-  searchResults.innerHTML = matches
-    .map(
-      (item, index) => `
+  searchResults.innerHTML =
+    matches
+      .map(
+        (item, index) => `
         <button type="button" data-pick="${item.symbol}" class="${index === searchIndex ? "active" : ""}">
           <span>${item.base}/${item.quote}</span>
           <span>${item.symbol}</span>
         </button>
       `,
-    )
-    .join("");
+      )
+      .join("") + blocked;
 }
 
 function applyLiveCandle(close: number): void {
@@ -303,8 +377,9 @@ async function loadChart(fit = true): Promise<void> {
   chartView?.setDrawings(loadDrawings(symbol));
 
   try {
+    const local = await fetchLocalBars(symbol, timeframe).catch(() => []);
     const [candles, ticker] = await Promise.all([
-      fetchKlines(symbol, timeframe, 500),
+      local.length ? Promise.resolve(local) : fetchKlines(symbol, timeframe, 500),
       fetchTicker24h(symbol).catch(() => null),
     ]);
     if (seq !== loadSeq) return;
@@ -312,6 +387,9 @@ async function loadChart(fit = true): Promise<void> {
       showError(`No candles returned for ${symbol} on ${timeframe}.`);
       return;
     }
+    storeStatusEl.textContent = local.length
+      ? `${local.length} local ${timeframe} bars for ${symbol}.`
+      : `No local ${timeframe} bars for ${symbol}. Chart is using the live public feed.`;
     chartView?.setCandles(candles, fit);
     if (ticker) {
       tickers.set(symbol, ticker);
@@ -462,6 +540,96 @@ window.addEventListener("popstate", () => {
   void loadChart();
 });
 
+function renderPaper(account: PaperAccount): void {
+  const position = account.positions.find((item) => item.symbol === symbol);
+  paperStatusEl.textContent = `Cash ${account.cash.toFixed(2)} · ${
+    position ? `${position.qty} ${symbol} @ ${position.avgPrice.toFixed(2)}` : "flat"
+  }`;
+  paperBlotterEl.innerHTML = account.orders
+    .slice(0, 8)
+    .map(
+      (order) =>
+        `<div>${order.side} ${order.qty} ${order.symbol} @ ${order.price.toFixed(2)}</div>`,
+    )
+    .join("");
+}
+
+async function refreshPaper(): Promise<void> {
+  try {
+    renderPaper(await fetchPaper());
+  } catch (error) {
+    paperStatusEl.textContent = error instanceof Error ? error.message : "Paper account unavailable.";
+  }
+}
+
+document.querySelector("#download-history")!.addEventListener("click", () => {
+  storeStatusEl.textContent = `Downloading ${symbol} ${timeframe}…`;
+  void downloadHistory(symbol, timeframe, 3)
+    .then((result) => {
+      storeStatusEl.textContent = `Stored ${result.bars} bars from ${result.files} Vision files plus the public updater.`;
+      return loadChart();
+    })
+    .catch((error: unknown) => {
+      showError(error instanceof Error ? error.message : "Download failed.");
+    });
+});
+
+document.querySelector("#update-history")!.addEventListener("click", () => {
+  void updateHistory(symbol, timeframe)
+    .then((result) => {
+      storeStatusEl.textContent = `Updated local store to ${result.bars} bars.`;
+      return loadChart(false);
+    })
+    .catch((error: unknown) => {
+      showError(error instanceof Error ? error.message : "Update failed.");
+    });
+});
+
+importFileEl.addEventListener("change", () => {
+  const file = importFileEl.files?.[0];
+  if (!file) return;
+  void importHistory(symbol, timeframe, file)
+    .then((result) => {
+      storeStatusEl.textContent = `Imported ${result.imported} rows. Store now has ${result.bars} bars.`;
+      importFileEl.value = "";
+      return loadChart();
+    })
+    .catch((error: unknown) => {
+      showError(error instanceof Error ? error.message : "Import failed.");
+    });
+});
+
+document.querySelector("#paper-buy")!.addEventListener("click", () => {
+  void placePaperOrder(symbol, "buy", Number(paperQtyEl.value))
+    .then(renderPaper)
+    .catch((error: unknown) => {
+      showError(error instanceof Error ? error.message : "Paper buy failed.");
+    });
+});
+
+document.querySelector("#paper-sell")!.addEventListener("click", () => {
+  void placePaperOrder(symbol, "sell", Number(paperQtyEl.value))
+    .then(renderPaper)
+    .catch((error: unknown) => {
+      showError(error instanceof Error ? error.message : "Paper sell failed.");
+    });
+});
+
+document.querySelector("#run-backtest")!.addEventListener("click", () => {
+  backtestStatusEl.textContent = "Running…";
+  void runBacktest(symbol, timeframe)
+    .then((result) => {
+      backtestStatusEl.textContent = `${result.strategy}: ${result.trades.length} trades, equity ${result.endEquity.toFixed(2)} (${result.returnPct.toFixed(2)}%).`;
+      backtestTradesEl.innerHTML = result.trades
+        .slice(0, 12)
+        .map((trade) => `<div>${trade.side} ${trade.qty.toFixed(6)} @ ${trade.price.toFixed(2)}</div>`)
+        .join("");
+    })
+    .catch((error: unknown) => {
+      backtestStatusEl.textContent = error instanceof Error ? error.message : "Backtest failed.";
+    });
+});
+
 async function boot(): Promise<void> {
   try {
     symbols = await fetchSpotSymbols();
@@ -469,7 +637,12 @@ async function boot(): Promise<void> {
     const message = error instanceof Error ? error.message : "Could not load the symbol list.";
     showError(message);
   }
-  await Promise.all([loadChart(), refreshWatchTickers()]);
+  try {
+    keyFlags = await fetchConfig();
+  } catch {
+    keyFlags = { stocksReady: false, futuresReady: false };
+  }
+  await Promise.all([loadChart(), refreshWatchTickers(), refreshPaper()]);
 }
 
 void boot();

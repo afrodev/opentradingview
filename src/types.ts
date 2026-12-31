@@ -37,10 +37,11 @@ export interface IndicatorToggles {
   bb: boolean;
 }
 
-export type DrawMode = "none" | "hline" | "trend";
+export type DrawMode = "none" | "hline" | "trend" | "rect";
 
 export type Drawing =
   | { id: string; type: "hline"; price: number }
-  | { id: string; type: "trend"; t1: number; p1: number; t2: number; p2: number };
+  | { id: string; type: "trend"; t1: number; p1: number; t2: number; p2: number }
+  | { id: string; type: "rect"; t1: number; p1: number; t2: number; p2: number };
 
 export type FeedStatus = "connecting" | "live" | "polling";

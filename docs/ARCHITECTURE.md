@@ -1,91 +1,101 @@
 # Architecture
 
-OpenTradingView is a static single-page app. The browser loads HTML/JS/CSS, then fetches public candles itself. There is no application server, database, or API key.
+OpenTradingView now runs as a localhost app. The browser loads the Vite UI, and a small Node server owns downloads, the bar store, paper trading, and backtests. There is still no paid service and no key in the frontend.
 
 ## Overview
 
 ```
-┌─────────────┐     static files      ┌──────────────────────┐
-│ GitHub Pages│ ───────────────────►  │ Browser (Vite SPA)   │
-│ or any CDN  │                       │  UI + Lightweight    │
-└─────────────┘                       │  Charts + indicators │
-                                      └──────────┬───────────┘
-                         HTTPS GET, no key       │        WSS, no key
-                                                 ▼
-                                      ┌──────────────────────┐
-                                      │ data-api.binance.    │
-                                      │ vision  /api/v3      │
-                                      │ klines, ticker,      │
-                                      │ exchangeInfo         │
-                                      └──────────────────────┘
-                                      ┌──────────────────────┐
-                                      │ data-stream.binance. │
-                                      │ vision  kline stream │
-                                      └──────────────────────┘
-
-Watchlist, last symbol, timeframe, indicator toggles, and per-symbol drawings live in localStorage.
-The current symbol and timeframe are also written to `?symbol=&tf=` so a chart can be shared.
+┌──────────────────────┐     /api      ┌─────────────────────────┐
+│ Browser (Vite SPA)   │ ────────────► │ Localhost server        │
+│  chart, drawings,    │               │  127.0.0.1:8787         │
+│  paper blotter,      │               │  reads .env if present  │
+│  backtest results    │               └───────────┬─────────────┘
+└──────────┬───────────┘                           │
+           │ live candles                          │ Vision zips, public klines
+           ▼                                       ▼
+┌──────────────────────┐               ┌─────────────────────────┐
+│ data-stream.binance. │               │ data.binance.vision     │
+│ vision               │               │ data-api.binance.vision │
+└──────────────────────┘               └───────────┬─────────────┘
+                                                   ▼
+                                       ┌─────────────────────────┐
+                                       │ data/  gitignored       │
+                                       │  bars/<SYMBOL>/<tf>.json│
+                                       │  paper.json             │
+                                       └─────────────────────────┘
 ```
+
+`npm run dev` starts the server and Vite. Vite proxies `/api` to the server. `npm start` serves `dist/` and the API from the same localhost process.
 
 ## Stack
 
 | Layer | Choice | Why |
 | --- | --- | --- |
-| App | Vite + TypeScript, no UI framework | Small static build, easy GitHub Pages hosting |
-| Chart | `lightweight-charts` 5.x (Apache-2.0) | Candles, volume, extra panes, free to use |
-| Data | Binance spot REST + public websocket | Public OHLCV, symbol list, live klines, no key |
-| Persistence | `localStorage` + URL query | Watchlist and drawings without accounts; shareable links |
-| Tests | Vitest | Indicator math and Binance kline mapping |
+| UI | Vite + TypeScript, no UI framework | Same chart app as before |
+| Chart | `lightweight-charts` 5.x (Apache-2.0) | Candles, volume, panes, drawings |
+| Server | Node `http` + `tsx` | Local downloads, disk store, paper fills, backtests |
+| History | Binance Vision spot zips + public kline updater | Keyless crypto history for personal local backtests |
+| Secrets | gitignored `.env`, server only | Future Alpaca and Massive keys never enter the bundle |
+| Persistence | `data/` on disk, plus `localStorage` for UI prefs | Bars and paper account stay on the machine |
+| Tests | Vitest | Indicators, kline mapping, CSV parse, paper fills, backtest |
 
 ## Data flow
 
-1. **Boot.** Read `?symbol=` and `?tf=` if present, otherwise restore from `localStorage`. Load the spot symbol list (`/exchangeInfo`), fetch 500 klines and a 24h ticker for the active symbol, and fetch 24h tickers for watchlist rows.
-2. **Search.** Filter the cached symbol list in the browser. No extra search API.
-3. **Chart.** Map Binance kline arrays to `{ time, open, high, low, close, volume }`. Time is converted from milliseconds to UTC seconds for Lightweight Charts.
-4. **Live updates.** After the REST snapshot, subscribe to `wss://data-stream.binance.vision/ws/<symbol>@kline_<interval>`. Each tick updates the current candle. If the socket fails, the UI shows **Polling** and REST reloads the chart every 30 seconds.
-5. **Indicators.** SMA, EMA, RSI, MACD, and Bollinger Bands are computed in the browser from the close series.
-6. **Drawings.** Horizontal lines are Lightweight Charts price lines. Trend lines are a canvas primitive. Both are stored per symbol in `localStorage`.
-7. **Watchlist.** Add/remove writes `opentradingview.watchlist.v1` in `localStorage`. Watchlist quotes still refresh over REST about every 30 seconds.
+1. **Boot.** The UI loads crypto symbols from Binance, asks the server for local bars, and falls back to the public kline feed if the store is empty.
+2. **Download.** `POST /api/download` fetches completed monthly Vision files, daily files for the current month, then the latest public klines. Rows are merged into `data/bars/<SYMBOL>/<tf>.json`.
+3. **Import.** `POST /api/import` accepts a user-owned CSV or zip and merges the same OHLC shape.
+4. **Chart.** Local bars win when they exist. Live websocket ticks still update the current candle.
+5. **Paper trading.** Market buy and sell fill at the public last price. Cash, position, and orders live in `data/paper.json`. This is not a broker.
+6. **Backtest.** `POST /api/backtest` runs an SMA 20/50 crossover on the local bars only. The cross is detected on the close. The fill is the next bar’s open. Equity is marked at each close.
+7. **Search.** Crypto symbols come from Binance `exchangeInfo`. NQ and stock rows are visible and disabled until keys exist. The server reports only whether keys are present, never the values.
+8. **Drawings.** Horizontal lines are price lines. Trend lines and rectangles are a canvas primitive. Both stay in `localStorage`.
 
 Main modules:
 
-- `src/data/binance.ts` — REST client and kline mapping
-- `src/data/stream.ts` — public kline websocket with reconnect
-- `src/indicators.ts` — SMA, EMA, Wilder RSI, MACD, Bollinger Bands
-- `src/chart.ts` — Lightweight Charts panes, live candle updates, drawings
-- `src/drawings.ts` — per-symbol drawing persistence
-- `src/url.ts` — shareable query params
-- `src/watchlist.ts` — local watchlist
-- `src/main.ts` — layout, search, timeframe/indicator/drawing controls
+- `server/index.ts` — localhost API and optional static UI
+- `server/vision.ts` — Vision download and public kline update
+- `server/store.ts` — disk bar store
+- `server/env.ts` — server-only `.env` reader
+- `src/klines.ts` — CSV parse, timestamp units, merge
+- `src/paper.ts` — paper account rules
+- `src/backtest.ts` — SMA crossover backtest
+- `src/chart.ts` — Lightweight Charts panes and drawings
+- `src/main.ts` — chart UI, download, paper blotter, backtest panel
+
+## Data plan, not built yet
+
+- Stocks: Alpaca Basic, SIP history, end at least 15 minutes old.
+- NQ and CME futures: Massive Futures Basic, 2 years, roll contracts in the app.
+- Do not use Yahoo, Stooq, Coinbase, or Kraken.
+
+Keys for those sources, when created, belong in `.env` and are read only by the server.
 
 ## Shipped vs later
 
 **Shipped**
 
-- Crypto spot symbols from Binance
-- Candles, volume, six timeframes
-- SMA, EMA, RSI, MACD, Bollinger Bands
-- Live websocket candles with REST fallback
-- Shareable symbol/timeframe URLs
-- Trend line and horizontal line drawings
-- Local watchlist
-- Static hosting
+- Localhost server and chart UI
+- Local gitignored bar store
+- Binance Vision download, public kline update, CSV/zip import
+- Paper market orders and blotter
+- Small SMA backtest with trades and equity
+- Crypto search, with disabled placeholders for NQ and stocks
+- Horizontal line, trend line, rectangle
 
 **Later**
 
-- Stocks and other asset classes, once a free source with acceptable terms is chosen
-- Fallback data source when Binance is geo-blocked, after a terms review
-- Per-indicator settings, more drawing tools, multi-chart layouts
-- Optional backend only if a future data source needs a key or CORS proxy
+- Alpaca stock history after keys exist
+- Massive futures history and contract rolls after keys exist
+- More strategies, fees, and slippage
+- Per-indicator settings and more drawing tools
 
 ## Hosting shape
 
-`npm run build` emits `dist/`. `vite.config.ts` sets `base: "./"` so the same files work at a domain root or on a GitHub Pages project path (`/opentradingview/`). Query params work on either path.
-
-A tiny backend is unnecessary because the chosen APIs are public and usable from the browser. If a later source blocks browser calls, add a free serverless proxy rather than a paid always-on server.
+Hosting is parked. The app is meant to run on localhost. A static GitHub Pages build cannot download Vision files or keep a disk bar store, so it is not the current target.
 
 ## Legal / product boundaries
 
 - Do not copy TradingView’s proprietary UI, assets, or trademarks. Factual comparison is fine.
-- Market data is displayed live from the provider; this project is not a data vendor.
-- Provider terms can forbid redistribution or third-party apps. The repo documents the source and leaves a human review task before treating a public deployment as production.
+- Downloaded bars are for personal local backtesting. Do not commit them or republish them.
+- Do not commit API keys.
+- Provider terms can forbid redistribution. The repo documents the source and leaves a human review task.
