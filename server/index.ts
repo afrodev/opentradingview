@@ -4,18 +4,14 @@ import { extname, join, normalize, resolve } from "node:path";
 import { runSmaCrossBacktest } from "../src/backtest";
 import { parseKlineCsv } from "../src/klines";
 import { applyMarketOrder, emptyAccount } from "../src/paper";
-import { isCryptoSymbol, isSafeSymbol, isStockSymbol } from "../src/symbols";
+import { FUTURES_ROOTS, isCryptoSymbol, isSafeSymbol } from "../src/symbols";
 import { TIMEFRAMES, type SymbolInfo, type Timeframe } from "../src/types";
-import { fetchSipBars, fetchStockAssets, requireAlpacaKeys, searchStockAssets } from "./alpaca";
+import { fetchStockAssets, searchStockAssets } from "./alpaca";
 import { keyStatus, loadSecrets } from "./env";
+import { ensureHistory, MIN_BACKTEST_BARS } from "./history";
 import { PaperStore } from "./paper-store";
 import { BarStore } from "./store";
-import {
-  downloadVisionHistory,
-  fetchLastPrice,
-  fetchRecentKlines,
-  unzipFirstCsv,
-} from "./vision";
+import { fetchLastPrice, unzipFirstCsv } from "./vision";
 
 const ROOT = process.cwd();
 const DATA_DIR = resolve(ROOT, "data");
@@ -29,10 +25,26 @@ const bars = new BarStore(DATA_DIR);
 const paper = new PaperStore(DATA_DIR);
 let stockAssets: SymbolInfo[] | null = null;
 
+const DEFAULT_STOCKS: SymbolInfo[] = ["AAPL", "MSFT", "SPY", "QQQ", "NVDA"].map((symbol) => ({
+  symbol,
+  base: symbol,
+  quote: "USD",
+}));
+
+const FUTURES_INFO: SymbolInfo[] = FUTURES_ROOTS.map((symbol) => ({
+  symbol,
+  base: symbol,
+  quote: "USD",
+}));
+
 async function stockSymbolList(): Promise<SymbolInfo[]> {
-  requireAlpacaKeys(secrets);
-  if (!stockAssets) stockAssets = await fetchStockAssets(secrets);
-  return stockAssets;
+  const status = keyStatus(secrets);
+  if (status.alpacaReady) {
+    if (!stockAssets) stockAssets = await fetchStockAssets(secrets);
+    return stockAssets;
+  }
+  if (status.massiveReady) return DEFAULT_STOCKS;
+  return [];
 }
 
 function lastLocalClose(symbol: string): number | null {
@@ -78,8 +90,26 @@ function parseTimeframe(value: string | null): Timeframe {
 
 function parseSymbol(value: string | null): string {
   const symbol = (value || "").trim().toUpperCase();
-  if (!isSafeSymbol(symbol)) throw new Error("Symbol must be a crypto pair such as BTCUSDT or a stock ticker such as AAPL.");
+  if (!isSafeSymbol(symbol)) {
+    throw new Error("Symbol must be a crypto pair such as BTCUSDT, a stock ticker such as AAPL, or a futures root such as NQ.");
+  }
   return symbol;
+}
+
+function configCopy() {
+  const status = keyStatus(secrets);
+  return {
+    localhostOnly: true,
+    ...status,
+    stocks: status.alpacaReady
+      ? "Alpaca Basic SIP history is available. Requests end at least 15 minutes ago."
+      : status.massiveReady
+        ? "Massive stock bars are available. History is consolidated trades, not IEX-only volume."
+        : "Stock history needs Alpaca keys or MASSIVE_API_KEY in local .env.local.",
+    futures: status.futuresReady
+      ? "Massive futures history is available. NQ charts the current front contract; rolls are not stitched into a continuous series."
+      : "NQ and CME futures need MASSIVE_API_KEY in local .env.local.",
+  };
 }
 
 async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -89,24 +119,31 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   }
 
   if (req.method === "GET" && url.pathname === "/api/config") {
-    send(res, 200, {
-      localhostOnly: true,
-      ...keyStatus(secrets),
-      stocks: keyStatus(secrets).stocksReady
-        ? "Alpaca Basic SIP history is available. Requests end at least 15 minutes ago."
-        : "Alpaca keys are missing. Put them in local .env.local.",
-      futures: "Massive Futures Basic, 2 years, roll contracts in the app. Not wired yet.",
-    });
+    send(res, 200, configCopy());
     return;
   }
 
   if (req.method === "GET" && url.pathname === "/api/symbols") {
-    if (!keyStatus(secrets).stocksReady) {
-      send(res, 200, { stocksReady: false, symbols: [], error: "Alpaca keys are missing." });
+    const status = keyStatus(secrets);
+    if (!status.stocksReady) {
+      send(res, 200, { stocksReady: false, symbols: [], error: "Stock keys are missing." });
       return;
     }
-    const symbols = searchStockAssets(await stockSymbolList(), url.searchParams.get("q") || "");
+    const query = url.searchParams.get("q") || "";
+    const symbols = status.alpacaReady
+      ? searchStockAssets(await stockSymbolList(), query)
+      : searchStockAssets(DEFAULT_STOCKS, query);
     send(res, 200, { stocksReady: true, symbols });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/futures") {
+    const status = keyStatus(secrets);
+    send(res, 200, {
+      futuresReady: status.futuresReady,
+      symbols: status.futuresReady ? FUTURES_INFO : [],
+      error: status.futuresReady ? undefined : "Put MASSIVE_API_KEY in .env.local.",
+    });
     return;
   }
 
@@ -118,8 +155,15 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (req.method === "GET" && url.pathname === "/api/bars") {
     const symbol = parseSymbol(url.searchParams.get("symbol"));
     const timeframe = parseTimeframe(url.searchParams.get("tf"));
-    const candles = bars.read(symbol, timeframe);
-    send(res, 200, { symbol, timeframe, candles });
+    const history = await ensureHistory(bars, secrets, symbol, timeframe);
+    send(res, 200, {
+      symbol,
+      timeframe,
+      candles: history.candles,
+      source: history.source,
+      fetched: history.fetched,
+      contract: history.contract ?? null,
+    });
     return;
   }
 
@@ -132,33 +176,16 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const symbol = parseSymbol(body.symbol ?? null);
     const timeframe = parseTimeframe(body.timeframe ?? null);
     const months = Math.min(Math.max(Number(body.months) || 3, 1), 24);
-    if (isStockSymbol(symbol)) {
-      const incoming = await fetchSipBars(secrets, symbol, timeframe, months);
-      if (!incoming.length) throw new Error(`Alpaca returned no SIP bars for ${symbol}.`);
-      const candles = bars.merge(symbol, timeframe, incoming);
-      send(res, 200, {
-        symbol,
-        timeframe,
-        source: "alpaca-sip",
-        files: 0,
-        bars: candles.length,
-        from: candles[0]?.time ?? null,
-        to: candles[candles.length - 1]?.time ?? null,
-      });
-      return;
-    }
-    if (!isCryptoSymbol(symbol)) throw new Error("Unsupported symbol.");
-    const downloaded = await downloadVisionHistory(symbol, timeframe, months);
-    const recent = await fetchRecentKlines(symbol, timeframe);
-    const candles = bars.merge(symbol, timeframe, [...downloaded.candles, ...recent]);
+    const history = await ensureHistory(bars, secrets, symbol, timeframe, { months, force: true });
     send(res, 200, {
       symbol,
       timeframe,
-      source: "binance",
-      files: downloaded.files,
-      bars: candles.length,
-      from: candles[0]?.time ?? null,
-      to: candles[candles.length - 1]?.time ?? null,
+      source: history.source,
+      files: 0,
+      bars: history.candles.length,
+      from: history.candles[0]?.time ?? null,
+      to: history.candles[history.candles.length - 1]?.time ?? null,
+      contract: history.contract ?? null,
     });
     return;
   }
@@ -170,15 +197,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     };
     const symbol = parseSymbol(body.symbol ?? null);
     const timeframe = parseTimeframe(body.timeframe ?? null);
-    if (isStockSymbol(symbol)) {
-      const incoming = await fetchSipBars(secrets, symbol, timeframe, 1);
-      const candles = bars.merge(symbol, timeframe, incoming);
-      send(res, 200, { symbol, timeframe, source: "alpaca-sip", bars: candles.length });
-      return;
-    }
-    const recent = await fetchRecentKlines(symbol, timeframe);
-    const candles = bars.merge(symbol, timeframe, recent);
-    send(res, 200, { symbol, timeframe, bars: candles.length });
+    const history = await ensureHistory(bars, secrets, symbol, timeframe, { force: true, months: 1 });
+    send(res, 200, {
+      symbol,
+      timeframe,
+      source: history.source,
+      bars: history.candles.length,
+      contract: history.contract ?? null,
+    });
     return;
   }
 
@@ -214,18 +240,20 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const symbol = parseSymbol(body.symbol ?? null);
     if (body.side !== "buy" && body.side !== "sell") throw new Error("Side must be buy or sell.");
     let price: number;
-    if (isStockSymbol(symbol)) {
-      const local = lastLocalClose(symbol);
-      if (!local) throw new Error(`No local SIP bars for ${symbol}. Download history first.`);
-      price = local;
-    } else {
+    if (isCryptoSymbol(symbol)) {
       try {
         price = await fetchLastPrice(symbol);
       } catch {
+        await ensureHistory(bars, secrets, symbol, "1h").catch(() => undefined);
         const local = lastLocalClose(symbol);
-        if (!local) throw new Error(`No fill price for ${symbol}. Download history or check the network.`);
+        if (!local) throw new Error(`No fill price for ${symbol}. Check the network.`);
         price = local;
       }
+    } else {
+      await ensureHistory(bars, secrets, symbol, "1h");
+      const local = lastLocalClose(symbol);
+      if (!local) throw new Error(`No fill price for ${symbol}.`);
+      price = local;
     }
     const next = applyMarketOrder(paper.read(), {
       symbol,
@@ -244,11 +272,17 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     };
     const symbol = parseSymbol(body.symbol ?? null);
     const timeframe = parseTimeframe(body.timeframe ?? null);
-    const candles = bars.read(symbol, timeframe);
-    if (candles.length < 60) {
-      throw new Error("Download or import at least 60 local bars before running a backtest.");
+    const history = await ensureHistory(bars, secrets, symbol, timeframe, { minBars: MIN_BACKTEST_BARS });
+    if (history.candles.length < MIN_BACKTEST_BARS) {
+      throw new Error(`Need at least ${MIN_BACKTEST_BARS} bars to run a backtest for ${symbol} ${timeframe}.`);
     }
-    send(res, 200, { symbol, timeframe, ...runSmaCrossBacktest(candles) });
+    send(res, 200, {
+      symbol,
+      timeframe,
+      source: history.source,
+      contract: history.contract ?? null,
+      ...runSmaCrossBacktest(history.candles),
+    });
     return;
   }
 

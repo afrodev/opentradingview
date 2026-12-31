@@ -20,8 +20,10 @@ function dayStamp(date: Date): string {
   return `${monthStamp(date)}-${pad(date.getUTCDate())}`;
 }
 
-async function downloadZipCsv(url: string): Promise<string | null> {
-  const response = await fetch(url);
+type FetchLike = typeof fetch;
+
+async function downloadZipCsv(url: string, fetchImpl: FetchLike = fetch): Promise<string | null> {
+  const response = await fetchImpl(url);
   if (response.status === 404) return null;
   if (!response.ok) {
     throw new Error(`Binance Vision download failed (${response.status}) for ${url}`);
@@ -45,6 +47,7 @@ export async function downloadVisionHistory(
   symbol: string,
   timeframe: Timeframe,
   months: number,
+  fetchImpl: FetchLike = fetch,
 ): Promise<{ candles: Candle[]; files: number }> {
   const now = new Date();
   const candles: Candle[] = [];
@@ -54,7 +57,7 @@ export async function downloadVisionHistory(
     const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - offset, 1));
     const stamp = monthStamp(date);
     const url = `${VISION}/monthly/klines/${symbol}/${timeframe}/${symbol}-${timeframe}-${stamp}.zip`;
-    const csv = await downloadZipCsv(url);
+    const csv = await downloadZipCsv(url, fetchImpl);
     if (!csv) continue;
     candles.push(...parseKlineCsv(csv));
     files += 1;
@@ -64,7 +67,7 @@ export async function downloadVisionHistory(
   for (let day = new Date(monthStart); day < now; day.setUTCDate(day.getUTCDate() + 1)) {
     const stamp = dayStamp(day);
     const url = `${VISION}/daily/klines/${symbol}/${timeframe}/${symbol}-${timeframe}-${stamp}.zip`;
-    const csv = await downloadZipCsv(url);
+    const csv = await downloadZipCsv(url, fetchImpl);
     if (!csv) continue;
     candles.push(...parseKlineCsv(csv));
     files += 1;
@@ -73,12 +76,17 @@ export async function downloadVisionHistory(
   return { candles, files };
 }
 
-export async function fetchRecentKlines(symbol: string, timeframe: Timeframe): Promise<Candle[]> {
+export async function fetchRecentKlines(
+  symbol: string,
+  timeframe: Timeframe,
+  fetchImpl: FetchLike = fetch,
+  limit = 1000,
+): Promise<Candle[]> {
   const url = new URL(REST);
   url.searchParams.set("symbol", symbol);
   url.searchParams.set("interval", timeframe);
-  url.searchParams.set("limit", "1000");
-  const response = await fetch(url);
+  url.searchParams.set("limit", String(limit));
+  const response = await fetchImpl(url);
   if (!response.ok) {
     throw new Error(`Public kline update failed (${response.status}).`);
   }
@@ -93,10 +101,10 @@ export async function fetchRecentKlines(symbol: string, timeframe: Timeframe): P
   }));
 }
 
-export async function fetchLastPrice(symbol: string): Promise<number> {
+export async function fetchLastPrice(symbol: string, fetchImpl: FetchLike = fetch): Promise<number> {
   const url = new URL("https://data-api.binance.vision/api/v3/ticker/price");
   url.searchParams.set("symbol", symbol);
-  const response = await fetch(url);
+  const response = await fetchImpl(url);
   if (!response.ok) throw new Error(`Could not read a fill price for ${symbol}.`);
   const body = (await response.json()) as { price?: string };
   const price = Number(body.price);

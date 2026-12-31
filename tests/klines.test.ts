@@ -2,10 +2,11 @@ import { describe, expect, it } from "vitest";
 import { mergeCandles, parseKlineCsv, toUnixSeconds } from "../src/klines";
 
 describe("toUnixSeconds", () => {
-  it("accepts seconds, milliseconds, and microseconds", () => {
+  it("accepts seconds, milliseconds, microseconds, and nanoseconds", () => {
     expect(toUnixSeconds(1_700_000_000)).toBe(1_700_000_000);
     expect(toUnixSeconds(1_700_000_000_000)).toBe(1_700_000_000);
     expect(toUnixSeconds(1_700_000_000_000_000)).toBe(1_700_000_000);
+    expect(toUnixSeconds(1_700_000_000_000_000_000)).toBe(1_700_000_000);
   });
 });
 

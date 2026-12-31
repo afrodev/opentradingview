@@ -9,7 +9,13 @@ import {
   sipHistoryEnd,
 } from "../server/alpaca";
 import { keyStatus, loadSecrets } from "../server/env";
-import { isCryptoSymbol, isSafeSymbol, isStockSymbol } from "../src/symbols";
+import {
+  classifySymbol,
+  isCryptoSymbol,
+  isFuturesSymbol,
+  isSafeSymbol,
+  isStockSymbol,
+} from "../src/symbols";
 
 describe("symbols", () => {
   it("separates crypto pairs from stock tickers", () => {
@@ -18,6 +24,19 @@ describe("symbols", () => {
     expect(isStockSymbol("BRK.B")).toBe(true);
     expect(isSafeSymbol("AAPL")).toBe(true);
     expect(isStockSymbol("BTCUSDT")).toBe(false);
+  });
+
+  it("classifies NQ as futures, not as a stock", () => {
+    expect(isFuturesSymbol("NQ")).toBe(true);
+    expect(isFuturesSymbol("ES")).toBe(true);
+    expect(isFuturesSymbol("NQH7")).toBe(true);
+    expect(isStockSymbol("NQ")).toBe(false);
+    expect(isStockSymbol("AAPL")).toBe(true);
+    expect(isCryptoSymbol("BTCUSDT")).toBe(true);
+    expect(classifySymbol("NQ")).toBe("futures");
+    expect(classifySymbol("AAPL")).toBe("stock");
+    expect(classifySymbol("BTCUSDT")).toBe("crypto");
+    expect(isSafeSymbol("NQ")).toBe(true);
   });
 });
 
@@ -32,13 +51,27 @@ describe("loadSecrets", () => {
     const secrets = loadSecrets(root);
     expect(secrets.alpacaKeyId).toBe("from-local");
     expect(secrets.alpacaSecret).toBe("secret-local");
-    expect(keyStatus(secrets)).toEqual({ stocksReady: true, futuresReady: false });
+    expect(keyStatus(secrets)).toMatchObject({ stocksReady: true, futuresReady: false, alpacaReady: true });
     expect(JSON.stringify(keyStatus(secrets))).not.toContain("secret-local");
   });
 
   it("reports stocks as not ready when keys are absent", () => {
     const root = mkdtempSync(join(tmpdir(), "otv-env-empty-"));
     expect(keyStatus(loadSecrets(root)).stocksReady).toBe(false);
+  });
+
+  it("treats a Massive key as enough for stocks and futures without exposing the value", () => {
+    const root = mkdtempSync(join(tmpdir(), "otv-env-massive-"));
+    writeFileSync(join(root, ".env.local"), "MASSIVE_API_KEY=massive-secret\n");
+    const status = keyStatus(loadSecrets(root));
+    expect(status).toMatchObject({
+      stocksReady: true,
+      futuresReady: true,
+      massiveReady: true,
+      alpacaReady: false,
+      stockSource: "massive-stocks",
+    });
+    expect(JSON.stringify(status)).not.toContain("massive-secret");
   });
 });
 

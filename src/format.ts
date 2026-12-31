@@ -24,10 +24,14 @@ export function formatVolume(value: number): string {
 }
 
 export function splitSymbol(symbol: string): { base: string; quote: string } {
+  const cleaned = symbol.replace(/^[CI]:/, "");
+  if (/^[A-Z]{6}$/.test(cleaned) && !/(USDT|USDC)$/.test(cleaned)) {
+    return { base: cleaned.slice(0, 3), quote: cleaned.slice(3) };
+  }
   for (const quote of ["USDT", "USDC", "BTC", "ETH", "BNB"]) {
-    if (symbol.endsWith(quote) && symbol.length > quote.length) {
-      return { base: symbol.slice(0, -quote.length), quote };
+    if (cleaned.endsWith(quote) && cleaned.length > quote.length) {
+      return { base: cleaned.slice(0, -quote.length), quote };
     }
   }
-  return { base: symbol, quote: "" };
+  return { base: cleaned, quote: "" };
 }

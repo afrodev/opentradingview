@@ -1,8 +1,9 @@
 import type { Candle } from "./types";
 
-/** Spot Vision files switched to microseconds in 2025. REST still uses milliseconds. */
+/** Spot Vision files switched to microseconds in 2025. REST still uses milliseconds. Massive futures use nanoseconds. */
 export function toUnixSeconds(raw: number): number {
   if (!Number.isFinite(raw)) return NaN;
+  if (raw >= 1e18) return Math.floor(raw / 1_000_000_000);
   if (raw >= 1e15) return Math.floor(raw / 1_000_000);
   if (raw >= 1e12) return Math.floor(raw / 1000);
   return Math.floor(raw);
