@@ -4,10 +4,11 @@ import { extname, join, normalize, resolve } from "node:path";
 import { runSmaCrossBacktest } from "../src/backtest";
 import { parseKlineCsv } from "../src/klines";
 import { applyMarketOrder, emptyAccount } from "../src/paper";
-import { isCryptoSymbol, isSafeSymbol, isStockSymbol } from "../src/symbols";
+import { isCryptoSymbol, isFuturesSymbol, isSafeSymbol, isStockSymbol } from "../src/symbols";
 import { TIMEFRAMES, type SymbolInfo, type Timeframe } from "../src/types";
 import { fetchSipBars, fetchStockAssets, requireAlpacaKeys, searchStockAssets } from "./alpaca";
 import { keyStatus, loadSecrets } from "./env";
+import { MassiveClient, requireMassiveKey } from "./massive";
 import { PaperStore } from "./paper-store";
 import { BarStore } from "./store";
 import {
@@ -27,7 +28,19 @@ const serveStatic = process.argv.includes("--static");
 const secrets = loadSecrets(ROOT);
 const bars = new BarStore(DATA_DIR);
 const paper = new PaperStore(DATA_DIR);
+const massive = new MassiveClient(secrets.massiveKey);
 let stockAssets: SymbolInfo[] | null = null;
+
+function requireFuturesKey(): void {
+  requireMassiveKey(secrets.massiveKey);
+}
+
+async function downloadFutures(symbol: string, timeframe: Timeframe) {
+  requireFuturesKey();
+  const downloaded = await massive.downloadContinuous(symbol, timeframe);
+  const candles = bars.write(symbol, timeframe, downloaded.candles);
+  return { candles, contracts: downloaded.contracts };
+}
 
 async function stockSymbolList(): Promise<SymbolInfo[]> {
   requireAlpacaKeys(secrets);
@@ -78,7 +91,9 @@ function parseTimeframe(value: string | null): Timeframe {
 
 function parseSymbol(value: string | null): string {
   const symbol = (value || "").trim().toUpperCase();
-  if (!isSafeSymbol(symbol)) throw new Error("Symbol must be a crypto pair such as BTCUSDT or a stock ticker such as AAPL.");
+  if (!isSafeSymbol(symbol)) {
+    throw new Error("Symbol must be a crypto pair such as BTCUSDT, a stock ticker such as AAPL, or a futures root such as NQ.");
+  }
   return symbol;
 }
 
@@ -95,7 +110,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       stocks: keyStatus(secrets).stocksReady
         ? "Alpaca Basic SIP history is available. Requests end at least 15 minutes ago."
         : "Alpaca keys are missing. Put them in local .env.local.",
-      futures: "Massive Futures Basic, 2 years, roll contracts in the app. Not wired yet.",
+      futures: keyStatus(secrets).futuresReady
+        ? "Massive Futures Basic is available. History is delayed 8 hours, reaches back 2 years, and NQ is a rolled continuous series."
+        : "Massive key is missing. Put MASSIVE_API_KEY in local .env.local.",
     });
     return;
   }
@@ -118,6 +135,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (req.method === "GET" && url.pathname === "/api/bars") {
     const symbol = parseSymbol(url.searchParams.get("symbol"));
     const timeframe = parseTimeframe(url.searchParams.get("tf"));
+    if (isFuturesSymbol(symbol)) requireFuturesKey();
     const candles = bars.read(symbol, timeframe);
     send(res, 200, { symbol, timeframe, candles });
     return;
@@ -144,6 +162,19 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         bars: candles.length,
         from: candles[0]?.time ?? null,
         to: candles[candles.length - 1]?.time ?? null,
+      });
+      return;
+    }
+    if (isFuturesSymbol(symbol)) {
+      const downloaded = await downloadFutures(symbol, timeframe);
+      send(res, 200, {
+        symbol,
+        timeframe,
+        source: "massive-continuous",
+        files: downloaded.contracts.length,
+        bars: downloaded.candles.length,
+        from: downloaded.candles[0]?.time ?? null,
+        to: downloaded.candles[downloaded.candles.length - 1]?.time ?? null,
       });
       return;
     }
@@ -176,6 +207,17 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       send(res, 200, { symbol, timeframe, source: "alpaca-sip", bars: candles.length });
       return;
     }
+    if (isFuturesSymbol(symbol)) {
+      const downloaded = await downloadFutures(symbol, timeframe);
+      send(res, 200, {
+        symbol,
+        timeframe,
+        source: "massive-continuous",
+        bars: downloaded.candles.length,
+      });
+      return;
+    }
+    if (!isCryptoSymbol(symbol)) throw new Error("Unsupported symbol.");
     const recent = await fetchRecentKlines(symbol, timeframe);
     const candles = bars.merge(symbol, timeframe, recent);
     send(res, 200, { symbol, timeframe, bars: candles.length });
@@ -185,6 +227,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (req.method === "POST" && url.pathname === "/api/import") {
     const symbol = parseSymbol(url.searchParams.get("symbol"));
     const timeframe = parseTimeframe(url.searchParams.get("tf"));
+    if (isFuturesSymbol(symbol)) requireFuturesKey();
     const filename = (url.searchParams.get("name") || "upload.csv").toLowerCase();
     const bytes = await readBody(req);
     const text = filename.endsWith(".zip") ? unzipFirstCsv(bytes) : bytes.toString("utf8");
@@ -214,9 +257,16 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const symbol = parseSymbol(body.symbol ?? null);
     if (body.side !== "buy" && body.side !== "sell") throw new Error("Side must be buy or sell.");
     let price: number;
-    if (isStockSymbol(symbol)) {
+    if (isStockSymbol(symbol) || isFuturesSymbol(symbol)) {
+      if (isFuturesSymbol(symbol)) requireFuturesKey();
       const local = lastLocalClose(symbol);
-      if (!local) throw new Error(`No local SIP bars for ${symbol}. Download history first.`);
+      if (!local) {
+        throw new Error(
+          isFuturesSymbol(symbol)
+            ? `No local futures bars for ${symbol}. Download history first.`
+            : `No local SIP bars for ${symbol}. Download history first.`,
+        );
+      }
       price = local;
     } else {
       try {
@@ -244,6 +294,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     };
     const symbol = parseSymbol(body.symbol ?? null);
     const timeframe = parseTimeframe(body.timeframe ?? null);
+    if (isFuturesSymbol(symbol)) requireFuturesKey();
     const candles = bars.read(symbol, timeframe);
     if (candles.length < 60) {
       throw new Error("Download or import at least 60 local bars before running a backtest.");

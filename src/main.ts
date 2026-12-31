@@ -18,7 +18,7 @@ import {
   runBacktest,
   updateHistory,
 } from "./data/local";
-import { isStockSymbol } from "./symbols";
+import { FUTURES_ROOTS, isCryptoSymbol, isFuturesSymbol, isStockSymbol } from "./symbols";
 import { KlineStream } from "./data/stream";
 import type { PaperAccount } from "./paper";
 import { loadDrawings, saveDrawings } from "./drawings";
@@ -86,7 +86,7 @@ app.innerHTML = `
         <span>Localhost charts and backtests</span>
       </div>
       <div class="search-wrap">
-        <input id="search" type="search" placeholder="Search crypto, or NQ / AAPL later" autocomplete="off" />
+        <input id="search" type="search" placeholder="Search crypto, stocks, or NQ" autocomplete="off" />
         <div id="search-results" class="search-results" hidden></div>
       </div>
       <div class="tf-group" id="timeframes"></div>
@@ -122,8 +122,8 @@ app.innerHTML = `
         <h2>Local history</h2>
         <p id="store-status">No local bars loaded yet.</p>
         <div class="dock-actions">
-          <button type="button" id="download-history">Download Binance Vision</button>
-          <button type="button" id="update-history">Update recent klines</button>
+          <button type="button" id="download-history">Download history</button>
+          <button type="button" id="update-history">Update local bars</button>
           <label class="file-btn">Import CSV/zip<input id="import-file" type="file" accept=".csv,.zip,text/csv,application/zip" /></label>
         </div>
       </div>
@@ -148,7 +148,7 @@ app.innerHTML = `
       </div>
     </section>
     <footer class="status">
-      <span>Localhost only. Crypto history from Binance Vision and public klines. Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts</a>.</span>
+      <span>Localhost only. Crypto from Binance, stocks from Alpaca SIP, futures from Massive. Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts</a>.</span>
       <span>Stocks and NQ stay empty until Alpaca and Massive keys exist on the server. Not affiliated with TradingView or Binance.</span>
     </footer>
   </div>
@@ -186,6 +186,7 @@ let searchIndex = 0;
 let drawMode: DrawMode = "none";
 let feedStatus: FeedStatus = "connecting";
 let keyFlags = { stocksReady: false, futuresReady: false };
+let futuresDownload: Promise<void> | null = null;
 const stream = new KlineStream();
 
 function showError(message: string | null): void {
@@ -292,14 +293,12 @@ function renderQuote(ticker: Ticker24h | null): void {
 
 function blockedSearchRows(query: string): string {
   const q = query.trim().toUpperCase();
-  const wantsFutures = !q || q.includes("NQ") || q.includes("ES") || q.includes("FUT");
+  const wantsFutures = !q || q.includes("NQ") || q.includes("ES") || q.includes("FUT") || isFuturesSymbol(q);
   const wantsStocks = !q || /^[A-Z.]{1,5}$/.test(q);
   const rows: string[] = [];
-  if (wantsFutures) {
+  if (wantsFutures && !keyFlags.futuresReady) {
     rows.push(
-      `<button type="button" disabled class="blocked"><span>NQ and CME futures</span><span>${
-        keyFlags.futuresReady ? "Massive key found; futures data is not wired yet" : "Needs a Massive key later"
-      }</span></button>`,
+      `<button type="button" disabled class="blocked"><span>NQ and CME futures</span><span>Massive key is missing</span></button>`,
     );
   }
   if (wantsStocks && !keyFlags.stocksReady) {
@@ -308,6 +307,13 @@ function blockedSearchRows(query: string): string {
     );
   }
   return rows.join("");
+}
+
+function futuresMatches(query: string): SymbolInfo[] {
+  if (!keyFlags.futuresReady) return [];
+  const q = query.trim().toUpperCase();
+  const roots = !q ? ["NQ", "ES", "MNQ", "MES"] : FUTURES_ROOTS.filter((root) => root.startsWith(q) || root.includes(q));
+  return roots.map((symbol) => ({ symbol, base: symbol, quote: "" }));
 }
 
 function stockMatches(query: string): SymbolInfo[] {
@@ -320,7 +326,7 @@ function stockMatches(query: string): SymbolInfo[] {
 }
 
 function renderSearch(query: string): void {
-  const matches = [...searchSymbols(symbols, query), ...stockMatches(query)];
+  const matches = [...searchSymbols(symbols, query), ...stockMatches(query), ...futuresMatches(query)];
   const blocked = blockedSearchRows(query);
   if (!matches.length && !blocked) {
     searchResults.hidden = true;
@@ -353,7 +359,7 @@ function applyLiveCandle(close: number): void {
 
 async function refreshWatchTickers(): Promise<void> {
   try {
-    const cryptoWatch = watchlist.filter((item) => !isStockSymbol(item));
+    const cryptoWatch = watchlist.filter((item) => isCryptoSymbol(item));
     const rows = await fetchTickers24h(cryptoWatch);
     tickers = new Map(rows.map((row) => [row.symbol, row]));
     renderWatchlist();
@@ -405,7 +411,12 @@ async function loadChart(fit = true): Promise<void> {
 
   try {
     const stock = isStockSymbol(symbol);
-    if (stock) stream.stop();
+    const futures = isFuturesSymbol(symbol);
+    const localOnly = stock || futures;
+    if (localOnly) stream.stop();
+    if (futures && !keyFlags.futuresReady) {
+      throw new Error("Massive key is missing. Put MASSIVE_API_KEY in local .env.local.");
+    }
     let local = await fetchLocalBars(symbol, timeframe).catch(() => []);
     if (stock && !local.length) {
       if (!keyFlags.stocksReady) {
@@ -414,9 +425,19 @@ async function loadChart(fit = true): Promise<void> {
       await downloadHistory(symbol, timeframe, 3);
       local = await fetchLocalBars(symbol, timeframe);
     }
+    if (futures && !local.length) {
+      storeStatusEl.textContent = `Downloading ${symbol} from Massive. Futures Basic allows 5 requests a minute, so this can take several minutes.`;
+      if (!futuresDownload) {
+        futuresDownload = downloadHistory(symbol, timeframe, 24).then(() => undefined).finally(() => {
+          futuresDownload = null;
+        });
+      }
+      await futuresDownload;
+      local = await fetchLocalBars(symbol, timeframe);
+    }
     const [candles, ticker] = await Promise.all([
-      local.length || stock ? Promise.resolve(local) : fetchKlines(symbol, timeframe, 500),
-      stock ? Promise.resolve(quoteFromBars(symbol, local)) : fetchTicker24h(symbol).catch(() => null),
+      local.length || localOnly ? Promise.resolve(local) : fetchKlines(symbol, timeframe, 500),
+      localOnly ? Promise.resolve(quoteFromBars(symbol, local)) : fetchTicker24h(symbol).catch(() => null),
     ]);
     if (seq !== loadSeq) return;
     if (!candles.length) {
@@ -436,6 +457,9 @@ async function loadChart(fit = true): Promise<void> {
     }
     if (stock) {
       feedStatusEl.textContent = "SIP history, 15m delayed";
+      feedStatusEl.dataset.status = "polling";
+    } else if (futures) {
+      feedStatusEl.textContent = "Massive futures, 8h delayed";
       feedStatusEl.dataset.status = "polling";
     } else {
       startStream();
@@ -615,12 +639,16 @@ async function refreshPaper(): Promise<void> {
 }
 
 document.querySelector("#download-history")!.addEventListener("click", () => {
-  storeStatusEl.textContent = `Downloading ${symbol} ${timeframe}…`;
-  void downloadHistory(symbol, timeframe, 3)
+  storeStatusEl.textContent = isFuturesSymbol(symbol)
+    ? `Downloading ${symbol} from Massive. Futures Basic allows 5 requests a minute, so this can take several minutes.`
+    : `Downloading ${symbol} ${timeframe}…`;
+  void downloadHistory(symbol, timeframe, isFuturesSymbol(symbol) ? 24 : 3)
     .then((result) => {
       storeStatusEl.textContent = isStockSymbol(symbol)
         ? `Stored ${result.bars} Alpaca SIP bars for ${symbol}.`
-        : `Stored ${result.bars} bars from ${result.files} Vision files plus the public updater.`;
+        : isFuturesSymbol(symbol)
+          ? `Stored ${result.bars} rolled Massive bars for ${symbol}.`
+          : `Stored ${result.bars} bars from ${result.files} Vision files plus the public updater.`;
       return loadChart();
     })
     .catch((error: unknown) => {
