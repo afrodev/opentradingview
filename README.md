@@ -13,7 +13,7 @@ Hosting is parked. The current target is **localhost only**.
 - Localhost server plus the chart UI
 - Search crypto spot symbols (`BTCUSDT`, `ETHUSDT`, …)
 - Search and chart US stocks and ETFs such as `AAPL` after Alpaca keys are present on the server. If the keys are missing, the stock row stays disabled and says the keys are missing. The app does not invent stock prices.
-- NQ stays disabled. Search says NQ needs a Massive key later.
+- Search and chart NQ and other listed CME futures after `MASSIVE_API_KEY` is present on the server. If the key is missing, the futures row stays disabled and says the key is missing. The app does not invent futures prices.
 - Candlestick chart with volume
 - Timeframes: 1m, 5m, 15m, 1h, 4h, 1d
 - Indicators: SMA 20/50, EMA 12/26, RSI 14, MACD, Bollinger Bands
@@ -41,12 +41,14 @@ Open [http://localhost:5173](http://localhost:5173). The UI talks to the localho
 To chart stored history:
 
 1. Leave the symbol on `BTCUSDT` and the timeframe on `1h`.
-2. Click **Download Binance Vision**.
+2. Click **Download history**.
 3. The chart reloads from the local bar store.
 
 Then you can place a paper buy and sell, and click **Run backtest**.
 
 For stocks, the server reads Alpaca keys from local `.env.local` or `.env`. After the keys are in place, restart `npm run dev`, search `AAPL`, and download or open the chart. Stock history is SIP, and each historical request ends at least 15 minutes ago. Paper fills and the backtester use those local stock bars.
+
+For NQ, put `MASSIVE_API_KEY` in local `.env.local`, restart `npm run dev`, search `NQ`, and download or open the chart. Futures Basic history is delayed 8 hours and reaches back about 2 years. The first download can take several minutes because the free tier allows 5 requests a minute. Paper fills and the backtester use the local rolled futures bars.
 
 ```bash
 npm test
@@ -60,13 +62,14 @@ npm start
 
 No API key is required for crypto.
 
-Stock keys stay on the server. Put them in gitignored `.env.local` or `.env`. The server accepts `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY` and Alpaca's usual `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`. The browser never receives key values. Do not commit `.env`, `.env.local`, or market-data files. Do not paste keys into chat.
+Stock and futures keys stay on the server. Put them in gitignored `.env.local` or `.env`. The server accepts `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`, Alpaca's usual `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`, and `MASSIVE_API_KEY`. The browser never receives key values. Do not commit `.env`, `.env.local`, or market-data files. Do not paste keys into chat.
 
 ```bash
 # ALPACA_API_KEY_ID=
 # ALPACA_API_SECRET_KEY=
 # APCA_API_KEY_ID=
 # APCA_API_SECRET_KEY=
+# MASSIVE_API_KEY=
 ```
 
 ## Data sources
@@ -80,15 +83,21 @@ Personal local backtesting only. This repo does not bundle market data.
 | Binance websocket on `wss://data-stream.binance.vision` | `<symbol>@kline_<interval>` | None | Live chart updates. Falls back to REST polling. |
 | User CSV or zip | OHLC rows you already have | None | Import stays on disk in `data/`. |
 | [Alpaca Basic](https://docs.alpaca.markets/docs/about-market-data-api) | SIP stock and ETF bars | Key and secret, server only | `feed=sip`. Historical `end` is at least 15 minutes old. IEX-only volume is not used. Bars are stored in `data/`. |
+| [Massive Futures Basic](https://massive.com/docs/rest/futures/aggregates) | CME contract bars for NQ, MNQ, ES, MES, YM, MYM, RTY, M2K, CL, MCL, GC, MGC, SI, HG, ZN, ZB, ZF, 6E, and 6J | Key, server only | About 2 years of delayed history. 5 requests a minute. No continuous ticker, so the app rolls contracts itself. `CL` here is crude oil futures. Bars are stored in `data/`. |
 
-### Planned later, not implemented
+### Continuous futures roll
 
-- **NQ and CME futures:** Massive Futures Basic. Two years of history. Roll contracts in the app.
-- Do not use Yahoo, Stooq, Coinbase, or Kraken as sources.
+Massive has no continuous contract such as `NQ` or `NQ1!`. A request for those tickers returns no bars. The server lists single contracts, downloads each contract that can be the front month, and stores one rolled series under the product root.
+
+Roll rule: the front contract is the nearest expiry whose last trade date is more than 8 calendar days after the session date. Massive notes that NQ volume often moves about 4 days before last trade, and that a volume comparison is the more precise switch. The free rate limit makes a per-session volume check expensive, so this app uses the fixed 8-day rule.
+
+Joined contracts trade at different prices, so the stored series is back-adjusted: at each roll, earlier OHLC values are shifted by the close gap between the outgoing and incoming contracts. Raw contract jumps are not left in the chart. Paper fills use the last local rolled close.
+
+Do not use Yahoo, Stooq, Coinbase, or Kraken as sources.
 
 ### Sources considered and not used
 
-- **Coinbase, Kraken, Yahoo, Stooq:** out of scope for this project. See the planned sources above.
+- **Coinbase, Kraken, Yahoo, Stooq:** out of scope for this project.
 - **CoinGecko / GeckoTerminal keyless API:** too tight a shared rate limit for charts, and OHLC has no volume.
 
 Binance public market data is governed by Binance’s terms. Review those terms before any public deployment. See [docs/TODO.md](docs/TODO.md).
