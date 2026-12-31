@@ -297,8 +297,8 @@ function renderQuote(ticker: Ticker24h | null): void {
 function blockedSearchRows(query: string): string {
   const q = query.trim().toUpperCase();
   const wantsFutures = !q || q.includes("NQ") || q.includes("ES") || q.includes("FUT") || FUTURES_ROOTS.some((root) => root.startsWith(q) || q.startsWith(root));
-  const wantsStocks = !q || /^[A-Z.]{1,5}$/.test(q);
-  const wantsFx = !q || q.includes("EUR") || q.includes("USD") || q === "EURUSD";
+  const wantsStocks = (!q || /^[A-Z.]{1,5}$/.test(q)) && !wantsFutures;
+  const wantsFx = !q || q.includes("EUR") || q === "EURUSD" || q.includes("SPX") || q.startsWith("I:");
   const rows: string[] = [];
   if (wantsFutures && !keyFlags.futuresReady) {
     rows.push(
