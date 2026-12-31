@@ -56,8 +56,13 @@ export function loadSecrets(root = process.cwd()): ServerSecrets {
 }
 
 export function keyStatus(secrets: ServerSecrets) {
+  const alpacaReady = Boolean(secrets.alpacaKeyId && secrets.alpacaSecret);
+  const massiveReady = Boolean(secrets.massiveKey);
   return {
-    stocksReady: Boolean(secrets.alpacaKeyId && secrets.alpacaSecret),
-    futuresReady: Boolean(secrets.massiveKey),
+    stocksReady: alpacaReady || massiveReady,
+    futuresReady: massiveReady,
+    alpacaReady,
+    massiveReady,
+    stockSource: alpacaReady ? "alpaca-sip" : massiveReady ? "massive-stocks" : null,
   };
 }

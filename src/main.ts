@@ -1,24 +1,29 @@
 import "./style.css";
 import { ChartView } from "./chart";
 import {
-  fetchKlines,
   fetchSpotSymbols,
   fetchTicker24h,
   fetchTickers24h,
   searchSymbols,
 } from "./data/binance";
 import {
-  downloadHistory,
   fetchConfig,
+  fetchFuturesSymbols,
   fetchLocalBars,
   fetchPaper,
   fetchStockSymbols,
   importHistory,
   placePaperOrder,
   runBacktest,
-  updateHistory,
 } from "./data/local";
-import { isStockSymbol } from "./symbols";
+import {
+  FUTURES_ROOTS,
+  isCryptoSymbol,
+  isForexSymbol,
+  isFuturesSymbol,
+  isIndexSymbol,
+  isStockSymbol,
+} from "./symbols";
 import { KlineStream } from "./data/stream";
 import type { PaperAccount } from "./paper";
 import { loadDrawings, saveDrawings } from "./drawings";
@@ -86,7 +91,7 @@ app.innerHTML = `
         <span>Localhost charts and backtests</span>
       </div>
       <div class="search-wrap">
-        <input id="search" type="search" placeholder="Search crypto, or NQ / AAPL later" autocomplete="off" />
+        <input id="search" type="search" placeholder="Search BTCUSDT, AAPL, NQ, EURUSD" autocomplete="off" />
         <div id="search-results" class="search-results" hidden></div>
       </div>
       <div class="tf-group" id="timeframes"></div>
@@ -119,11 +124,9 @@ app.innerHTML = `
     </div>
     <section class="dock">
       <div class="dock-card">
-        <h2>Local history</h2>
-        <p id="store-status">No local bars loaded yet.</p>
+        <h2>History</h2>
+        <p id="store-status">History loads automatically for the selected symbol.</p>
         <div class="dock-actions">
-          <button type="button" id="download-history">Download Binance Vision</button>
-          <button type="button" id="update-history">Update recent klines</button>
           <label class="file-btn">Import CSV/zip<input id="import-file" type="file" accept=".csv,.zip,text/csv,application/zip" /></label>
         </div>
       </div>
@@ -143,13 +146,13 @@ app.innerHTML = `
         <div class="dock-actions">
           <button type="button" id="run-backtest">Run backtest</button>
         </div>
-        <p id="backtest-status">Needs local bars.</p>
+        <p id="backtest-status">Pick a symbol and timeframe, then run. History loads on its own.</p>
         <div id="backtest-trades" class="blotter"></div>
       </div>
     </section>
     <footer class="status">
-      <span>Localhost only. Crypto history from Binance Vision and public klines. Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts</a>.</span>
-      <span>Stocks and NQ stay empty until Alpaca and Massive keys exist on the server. Not affiliated with TradingView or Binance.</span>
+      <span>Localhost only. Crypto history from Binance public klines. Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts</a>.</span>
+      <span>Stocks use Alpaca SIP or Massive. NQ needs MASSIVE_API_KEY on the server. Not affiliated with TradingView or Binance.</span>
     </footer>
   </div>
 `;
@@ -179,13 +182,14 @@ let indicators = loadIndicators();
 let watchlist = loadWatchlist();
 let symbols: SymbolInfo[] = [];
 let stockSymbols: SymbolInfo[] = [];
+let futuresSymbols: SymbolInfo[] = [];
 let tickers = new Map<string, Ticker24h>();
 let chartView: ChartView | null = null;
 let loadSeq = 0;
 let searchIndex = 0;
 let drawMode: DrawMode = "none";
 let feedStatus: FeedStatus = "connecting";
-let keyFlags = { stocksReady: false, futuresReady: false };
+let keyFlags = { stocksReady: false, futuresReady: false, alpacaReady: false, massiveReady: false };
 const stream = new KlineStream();
 
 function showError(message: string | null): void {
@@ -292,19 +296,23 @@ function renderQuote(ticker: Ticker24h | null): void {
 
 function blockedSearchRows(query: string): string {
   const q = query.trim().toUpperCase();
-  const wantsFutures = !q || q.includes("NQ") || q.includes("ES") || q.includes("FUT");
+  const wantsFutures = !q || q.includes("NQ") || q.includes("ES") || q.includes("FUT") || FUTURES_ROOTS.some((root) => root.startsWith(q) || q.startsWith(root));
   const wantsStocks = !q || /^[A-Z.]{1,5}$/.test(q);
+  const wantsFx = !q || q.includes("EUR") || q.includes("USD") || q === "EURUSD";
   const rows: string[] = [];
-  if (wantsFutures) {
+  if (wantsFutures && !keyFlags.futuresReady) {
     rows.push(
-      `<button type="button" disabled class="blocked"><span>NQ and CME futures</span><span>${
-        keyFlags.futuresReady ? "Massive key found; futures data is not wired yet" : "Needs a Massive key later"
-      }</span></button>`,
+      `<button type="button" disabled class="blocked"><span>NQ and CME futures</span><span>Put MASSIVE_API_KEY in .env.local</span></button>`,
     );
   }
   if (wantsStocks && !keyFlags.stocksReady) {
     rows.push(
-      `<button type="button" disabled class="blocked"><span>US stocks</span><span>Alpaca keys are missing</span></button>`,
+      `<button type="button" disabled class="blocked"><span>US stocks</span><span>Needs Alpaca keys or MASSIVE_API_KEY</span></button>`,
+    );
+  }
+  if (wantsFx && !keyFlags.massiveReady) {
+    rows.push(
+      `<button type="button" disabled class="blocked"><span>EURUSD and I:SPX</span><span>Put MASSIVE_API_KEY in .env.local</span></button>`,
     );
   }
   return rows.join("");
@@ -319,8 +327,34 @@ function stockMatches(query: string): SymbolInfo[] {
     .slice(0, 12);
 }
 
+function futuresMatches(query: string): SymbolInfo[] {
+  if (!keyFlags.futuresReady) return [];
+  const q = query.trim().toUpperCase();
+  const pool = futuresSymbols.length
+    ? futuresSymbols
+    : FUTURES_ROOTS.map((symbol) => ({ symbol, base: symbol, quote: "USD" }));
+  if (!q) return pool.slice(0, 4);
+  return pool.filter((item) => item.symbol.startsWith(q) || item.symbol.includes(q)).slice(0, 8);
+}
+
+function extraMassiveMatches(query: string): SymbolInfo[] {
+  if (!keyFlags.massiveReady) return [];
+  const q = query.trim().toUpperCase();
+  const extras: SymbolInfo[] = [
+    { symbol: "EURUSD", base: "EUR", quote: "USD" },
+    { symbol: "I:SPX", base: "SPX", quote: "" },
+  ];
+  if (!q) return extras;
+  return extras.filter((item) => item.symbol.includes(q) || item.base.includes(q));
+}
+
 function renderSearch(query: string): void {
-  const matches = [...searchSymbols(symbols, query), ...stockMatches(query)];
+  const matches = [
+    ...searchSymbols(symbols, query),
+    ...stockMatches(query),
+    ...futuresMatches(query),
+    ...extraMassiveMatches(query),
+  ];
   const blocked = blockedSearchRows(query);
   if (!matches.length && !blocked) {
     searchResults.hidden = true;
@@ -353,7 +387,7 @@ function applyLiveCandle(close: number): void {
 
 async function refreshWatchTickers(): Promise<void> {
   try {
-    const cryptoWatch = watchlist.filter((item) => !isStockSymbol(item));
+    const cryptoWatch = watchlist.filter((item) => isCryptoSymbol(item));
     const rows = await fetchTickers24h(cryptoWatch);
     tickers = new Map(rows.map((row) => [row.symbol, row]));
     renderWatchlist();
@@ -404,28 +438,21 @@ async function loadChart(fit = true): Promise<void> {
   chartView?.setDrawings(loadDrawings(symbol));
 
   try {
-    const stock = isStockSymbol(symbol);
-    if (stock) stream.stop();
-    let local = await fetchLocalBars(symbol, timeframe).catch(() => []);
-    if (stock && !local.length) {
-      if (!keyFlags.stocksReady) {
-        throw new Error("Alpaca keys are missing. Put them in local .env.local.");
-      }
-      await downloadHistory(symbol, timeframe, 3);
-      local = await fetchLocalBars(symbol, timeframe);
-    }
-    const [candles, ticker] = await Promise.all([
-      local.length || stock ? Promise.resolve(local) : fetchKlines(symbol, timeframe, 500),
-      stock ? Promise.resolve(quoteFromBars(symbol, local)) : fetchTicker24h(symbol).catch(() => null),
-    ]);
+    const crypto = isCryptoSymbol(symbol);
+    if (!crypto) stream.stop();
+    storeStatusEl.textContent = `Loading ${symbol} ${timeframe} history…`;
+    const history = await fetchLocalBars(symbol, timeframe);
+    const candles = history.candles;
+    const ticker = crypto
+      ? await fetchTicker24h(symbol).catch(() => quoteFromBars(symbol, candles))
+      : quoteFromBars(symbol, candles);
     if (seq !== loadSeq) return;
     if (!candles.length) {
       showError(`No candles returned for ${symbol} on ${timeframe}.`);
       return;
     }
-    storeStatusEl.textContent = local.length
-      ? `${local.length} local ${timeframe} bars for ${symbol}.`
-      : `No local ${timeframe} bars for ${symbol}. Chart is using the live public feed.`;
+    const contractNote = history.contract && history.contract !== symbol ? ` · front ${history.contract}` : "";
+    storeStatusEl.textContent = `${candles.length} ${timeframe} bars for ${symbol}${contractNote}. Cached on disk.`;
     chartView?.setCandles(candles, fit);
     if (ticker) {
       tickers.set(symbol, ticker);
@@ -434,16 +461,26 @@ async function loadChart(fit = true): Promise<void> {
     } else {
       renderQuote(null);
     }
-    if (stock) {
-      feedStatusEl.textContent = "SIP history, 15m delayed";
+    if (crypto) {
+      startStream();
+    } else if (isStockSymbol(symbol)) {
+      feedStatusEl.textContent = keyFlags.alpacaReady ? "SIP history, 15m delayed" : "Massive stock history";
+      feedStatusEl.dataset.status = "polling";
+    } else if (isFuturesSymbol(symbol)) {
+      feedStatusEl.textContent = "Massive futures, front contract";
+      feedStatusEl.dataset.status = "polling";
+    } else if (isForexSymbol(symbol) || isIndexSymbol(symbol)) {
+      feedStatusEl.textContent = "Massive history";
       feedStatusEl.dataset.status = "polling";
     } else {
-      startStream();
+      feedStatusEl.textContent = "History";
+      feedStatusEl.dataset.status = "polling";
     }
   } catch (error) {
     if (seq !== loadSeq) return;
     const message = error instanceof Error ? error.message : "Failed to load chart data.";
     showError(message);
+    storeStatusEl.textContent = message;
     feedStatus = "polling";
     renderFeedStatus();
   }
@@ -614,31 +651,6 @@ async function refreshPaper(): Promise<void> {
   }
 }
 
-document.querySelector("#download-history")!.addEventListener("click", () => {
-  storeStatusEl.textContent = `Downloading ${symbol} ${timeframe}…`;
-  void downloadHistory(symbol, timeframe, 3)
-    .then((result) => {
-      storeStatusEl.textContent = isStockSymbol(symbol)
-        ? `Stored ${result.bars} Alpaca SIP bars for ${symbol}.`
-        : `Stored ${result.bars} bars from ${result.files} Vision files plus the public updater.`;
-      return loadChart();
-    })
-    .catch((error: unknown) => {
-      showError(error instanceof Error ? error.message : "Download failed.");
-    });
-});
-
-document.querySelector("#update-history")!.addEventListener("click", () => {
-  void updateHistory(symbol, timeframe)
-    .then((result) => {
-      storeStatusEl.textContent = `Updated local store to ${result.bars} bars.`;
-      return loadChart(false);
-    })
-    .catch((error: unknown) => {
-      showError(error instanceof Error ? error.message : "Update failed.");
-    });
-});
-
 importFileEl.addEventListener("change", () => {
   const file = importFileEl.files?.[0];
   if (!file) return;
@@ -670,7 +682,8 @@ document.querySelector("#paper-sell")!.addEventListener("click", () => {
 });
 
 document.querySelector("#run-backtest")!.addEventListener("click", () => {
-  backtestStatusEl.textContent = "Running…";
+  backtestStatusEl.textContent = "Loading history…";
+  backtestTradesEl.innerHTML = "";
   void runBacktest(symbol, timeframe)
     .then((result) => {
       backtestStatusEl.textContent = `${result.strategy}: ${result.trades.length} trades, equity ${result.endEquity.toFixed(2)} (${result.returnPct.toFixed(2)}%).`;
@@ -692,15 +705,28 @@ async function boot(): Promise<void> {
     showError(message);
   }
   try {
-    keyFlags = await fetchConfig();
+    const config = await fetchConfig();
+    keyFlags = {
+      stocksReady: Boolean(config.stocksReady),
+      futuresReady: Boolean(config.futuresReady),
+      alpacaReady: Boolean(config.alpacaReady),
+      massiveReady: Boolean(config.massiveReady),
+    };
   } catch {
-    keyFlags = { stocksReady: false, futuresReady: false };
+    keyFlags = { stocksReady: false, futuresReady: false, alpacaReady: false, massiveReady: false };
   }
   if (keyFlags.stocksReady) {
     try {
       stockSymbols = await fetchStockSymbols();
     } catch (error) {
       showError(error instanceof Error ? error.message : "Could not load stock symbols.");
+    }
+  }
+  if (keyFlags.futuresReady) {
+    try {
+      futuresSymbols = await fetchFuturesSymbols();
+    } catch {
+      futuresSymbols = FUTURES_ROOTS.map((item) => ({ symbol: item, base: item, quote: "USD" }));
     }
   }
   await Promise.all([loadChart(), refreshWatchTickers(), refreshPaper()]);

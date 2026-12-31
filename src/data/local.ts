@@ -10,10 +10,22 @@ async function readJson<T>(response: Response): Promise<T> {
   return body;
 }
 
-export async function fetchLocalBars(symbol: string, timeframe: Timeframe): Promise<Candle[]> {
+export interface LocalBarsResponse {
+  candles: Candle[];
+  source?: string;
+  fetched?: boolean;
+  contract?: string | null;
+}
+
+export async function fetchLocalBars(symbol: string, timeframe: Timeframe): Promise<LocalBarsResponse> {
   const url = `/api/bars?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(timeframe)}`;
-  const body = await readJson<{ candles: Candle[] }>(await fetch(url));
-  return body.candles ?? [];
+  const body = await readJson<LocalBarsResponse>(await fetch(url));
+  return {
+    candles: body.candles ?? [],
+    source: body.source,
+    fetched: body.fetched,
+    contract: body.contract ?? null,
+  };
 }
 
 export async function downloadHistory(
@@ -73,7 +85,10 @@ export async function placePaperOrder(
   );
 }
 
-export async function runBacktest(symbol: string, timeframe: Timeframe): Promise<BacktestResult> {
+export async function runBacktest(
+  symbol: string,
+  timeframe: Timeframe,
+): Promise<BacktestResult & { source?: string; contract?: string | null }> {
   return readJson(
     await fetch("/api/backtest", {
       method: "POST",
@@ -83,7 +98,17 @@ export async function runBacktest(symbol: string, timeframe: Timeframe): Promise
   );
 }
 
-export async function fetchConfig(): Promise<{ stocksReady: boolean; futuresReady: boolean }> {
+export interface AppConfig {
+  stocksReady: boolean;
+  futuresReady: boolean;
+  alpacaReady?: boolean;
+  massiveReady?: boolean;
+  stockSource?: string | null;
+  stocks?: string;
+  futures?: string;
+}
+
+export async function fetchConfig(): Promise<AppConfig> {
   return readJson(await fetch("/api/config"));
 }
 
@@ -92,5 +117,11 @@ export async function fetchStockSymbols(query = ""): Promise<SymbolInfo[]> {
     await fetch(`/api/symbols?q=${encodeURIComponent(query)}`),
   );
   if (!body.stocksReady) return [];
+  return body.symbols ?? [];
+}
+
+export async function fetchFuturesSymbols(): Promise<SymbolInfo[]> {
+  const body = await readJson<{ futuresReady: boolean; symbols: SymbolInfo[] }>(await fetch("/api/futures"));
+  if (!body.futuresReady) return [];
   return body.symbols ?? [];
 }
