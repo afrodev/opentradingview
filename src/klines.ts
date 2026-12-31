@@ -36,6 +36,4 @@ export function mergeCandles(existing: Candle[], incoming: Candle[]): Candle[] {
   return [...byTime.values()].sort((a, b) => a.time - b.time);
 }
 
-export function isSafeSymbol(symbol: string): boolean {
-  return /^[A-Z0-9]{2,20}$/.test(symbol);
-}
+export { isSafeSymbol } from "./symbols";

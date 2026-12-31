@@ -12,11 +12,13 @@ import {
   fetchConfig,
   fetchLocalBars,
   fetchPaper,
+  fetchStockSymbols,
   importHistory,
   placePaperOrder,
   runBacktest,
   updateHistory,
 } from "./data/local";
+import { isStockSymbol } from "./symbols";
 import { KlineStream } from "./data/stream";
 import type { PaperAccount } from "./paper";
 import { loadDrawings, saveDrawings } from "./drawings";
@@ -176,6 +178,7 @@ let timeframe = initialTimeframe();
 let indicators = loadIndicators();
 let watchlist = loadWatchlist();
 let symbols: SymbolInfo[] = [];
+let stockSymbols: SymbolInfo[] = [];
 let tickers = new Map<string, Ticker24h>();
 let chartView: ChartView | null = null;
 let loadSeq = 0;
@@ -299,18 +302,25 @@ function blockedSearchRows(query: string): string {
       }</span></button>`,
     );
   }
-  if (wantsStocks) {
+  if (wantsStocks && !keyFlags.stocksReady) {
     rows.push(
-      `<button type="button" disabled class="blocked"><span>US stocks</span><span>${
-        keyFlags.stocksReady ? "Alpaca key found; stock data is not wired yet" : "Needs an Alpaca key later"
-      }</span></button>`,
+      `<button type="button" disabled class="blocked"><span>US stocks</span><span>Alpaca keys are missing</span></button>`,
     );
   }
   return rows.join("");
 }
 
+function stockMatches(query: string): SymbolInfo[] {
+  if (!keyFlags.stocksReady) return [];
+  const q = query.trim().toUpperCase();
+  if (!q) return stockSymbols.filter((item) => ["AAPL", "MSFT", "SPY", "QQQ"].includes(item.symbol));
+  return stockSymbols
+    .filter((item) => item.symbol.startsWith(q) || item.symbol.includes(q))
+    .slice(0, 12);
+}
+
 function renderSearch(query: string): void {
-  const matches = searchSymbols(symbols, query);
+  const matches = [...searchSymbols(symbols, query), ...stockMatches(query)];
   const blocked = blockedSearchRows(query);
   if (!matches.length && !blocked) {
     searchResults.hidden = true;
@@ -324,7 +334,7 @@ function renderSearch(query: string): void {
       .map(
         (item, index) => `
         <button type="button" data-pick="${item.symbol}" class="${index === searchIndex ? "active" : ""}">
-          <span>${item.base}/${item.quote}</span>
+          <span>${item.quote ? `${item.base}/${item.quote}` : item.symbol}</span>
           <span>${item.symbol}</span>
         </button>
       `,
@@ -343,7 +353,8 @@ function applyLiveCandle(close: number): void {
 
 async function refreshWatchTickers(): Promise<void> {
   try {
-    const rows = await fetchTickers24h(watchlist);
+    const cryptoWatch = watchlist.filter((item) => !isStockSymbol(item));
+    const rows = await fetchTickers24h(cryptoWatch);
     tickers = new Map(rows.map((row) => [row.symbol, row]));
     renderWatchlist();
     const current = tickers.get(symbol);
@@ -351,6 +362,22 @@ async function refreshWatchTickers(): Promise<void> {
   } catch {
     // Watchlist quotes are secondary; the chart load reports hard failures.
   }
+}
+
+function quoteFromBars(nextSymbol: string, candles: { close: number; high: number; low: number; volume: number }[]): Ticker24h | null {
+  const last = candles[candles.length - 1];
+  const first = candles[0];
+  if (!last || !first) return null;
+  const change = first.close ? ((last.close - first.close) / first.close) * 100 : 0;
+  return {
+    symbol: nextSymbol,
+    lastPrice: last.close,
+    priceChangePercent: change,
+    highPrice: Math.max(...candles.map((candle) => candle.high)),
+    lowPrice: Math.min(...candles.map((candle) => candle.low)),
+    volume: candles.reduce((sum, candle) => sum + candle.volume, 0),
+    quoteVolume: 0,
+  };
 }
 
 function startStream(): void {
@@ -377,10 +404,19 @@ async function loadChart(fit = true): Promise<void> {
   chartView?.setDrawings(loadDrawings(symbol));
 
   try {
-    const local = await fetchLocalBars(symbol, timeframe).catch(() => []);
+    const stock = isStockSymbol(symbol);
+    if (stock) stream.stop();
+    let local = await fetchLocalBars(symbol, timeframe).catch(() => []);
+    if (stock && !local.length) {
+      if (!keyFlags.stocksReady) {
+        throw new Error("Alpaca keys are missing. Put them in local .env.local.");
+      }
+      await downloadHistory(symbol, timeframe, 3);
+      local = await fetchLocalBars(symbol, timeframe);
+    }
     const [candles, ticker] = await Promise.all([
-      local.length ? Promise.resolve(local) : fetchKlines(symbol, timeframe, 500),
-      fetchTicker24h(symbol).catch(() => null),
+      local.length || stock ? Promise.resolve(local) : fetchKlines(symbol, timeframe, 500),
+      stock ? Promise.resolve(quoteFromBars(symbol, local)) : fetchTicker24h(symbol).catch(() => null),
     ]);
     if (seq !== loadSeq) return;
     if (!candles.length) {
@@ -398,7 +434,12 @@ async function loadChart(fit = true): Promise<void> {
     } else {
       renderQuote(null);
     }
-    startStream();
+    if (stock) {
+      feedStatusEl.textContent = "SIP history, 15m delayed";
+      feedStatusEl.dataset.status = "polling";
+    } else {
+      startStream();
+    }
   } catch (error) {
     if (seq !== loadSeq) return;
     const message = error instanceof Error ? error.message : "Failed to load chart data.";
@@ -485,7 +526,18 @@ searchInput.addEventListener("focus", () => {
 
 searchInput.addEventListener("input", () => {
   searchIndex = 0;
-  renderSearch(searchInput.value);
+  const query = searchInput.value;
+  renderSearch(query);
+  if (keyFlags.stocksReady && query.trim()) {
+    void fetchStockSymbols(query)
+      .then((rows) => {
+        stockSymbols = rows;
+        if (searchInput.value === query) renderSearch(query);
+      })
+      .catch(() => {
+        // Keep the last stock matches; the chart load reports a hard failure.
+      });
+  }
 });
 
 searchInput.addEventListener("keydown", (event) => {
@@ -566,7 +618,9 @@ document.querySelector("#download-history")!.addEventListener("click", () => {
   storeStatusEl.textContent = `Downloading ${symbol} ${timeframe}…`;
   void downloadHistory(symbol, timeframe, 3)
     .then((result) => {
-      storeStatusEl.textContent = `Stored ${result.bars} bars from ${result.files} Vision files plus the public updater.`;
+      storeStatusEl.textContent = isStockSymbol(symbol)
+        ? `Stored ${result.bars} Alpaca SIP bars for ${symbol}.`
+        : `Stored ${result.bars} bars from ${result.files} Vision files plus the public updater.`;
       return loadChart();
     })
     .catch((error: unknown) => {
@@ -641,6 +695,13 @@ async function boot(): Promise<void> {
     keyFlags = await fetchConfig();
   } catch {
     keyFlags = { stocksReady: false, futuresReady: false };
+  }
+  if (keyFlags.stocksReady) {
+    try {
+      stockSymbols = await fetchStockSymbols();
+    } catch (error) {
+      showError(error instanceof Error ? error.message : "Could not load stock symbols.");
+    }
   }
   await Promise.all([loadChart(), refreshWatchTickers(), refreshPaper()]);
 }

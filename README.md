@@ -12,7 +12,8 @@ Hosting is parked. The current target is **localhost only**.
 
 - Localhost server plus the chart UI
 - Search crypto spot symbols (`BTCUSDT`, `ETHUSDT`, …)
-- Symbol search also shows where NQ and US stocks will go. Those rows stay disabled until keys exist. The app does not invent NQ or stock prices.
+- Search and chart US stocks and ETFs such as `AAPL` after Alpaca keys are present on the server. If the keys are missing, the stock row stays disabled and says the keys are missing. The app does not invent stock prices.
+- NQ stays disabled. Search says NQ needs a Massive key later.
 - Candlestick chart with volume
 - Timeframes: 1m, 5m, 15m, 1h, 4h, 1d
 - Indicators: SMA 20/50, EMA 12/26, RSI 14, MACD, Bollinger Bands
@@ -45,6 +46,8 @@ To chart stored history:
 
 Then you can place a paper buy and sell, and click **Run backtest**.
 
+For stocks, the server reads Alpaca keys from local `.env.local` or `.env`. After the keys are in place, restart `npm run dev`, search `AAPL`, and download or open the chart. Stock history is SIP, and each historical request ends at least 15 minutes ago. Paper fills and the backtester use those local stock bars.
+
 ```bash
 npm test
 npm run build
@@ -57,12 +60,13 @@ npm start
 
 No API key is required for crypto.
 
-When stock or futures keys exist later, put them only in a gitignored `.env` on this machine. The server reads that file. The browser never receives key values. Copy [.env.example](.env.example) to `.env`. Do not commit `.env`, and do not commit market-data files.
+Stock keys stay on the server. Put them in gitignored `.env.local` or `.env`. The server accepts `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY` and Alpaca's usual `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`. The browser never receives key values. Do not commit `.env`, `.env.local`, or market-data files. Do not paste keys into chat.
 
 ```bash
 # ALPACA_API_KEY_ID=
 # ALPACA_API_SECRET_KEY=
-# MASSIVE_API_KEY=
+# APCA_API_KEY_ID=
+# APCA_API_SECRET_KEY=
 ```
 
 ## Data sources
@@ -75,10 +79,10 @@ Personal local backtesting only. This repo does not bundle market data.
 | Binance public REST on `https://data-api.binance.vision` | Recent `klines`, ticker, `exchangeInfo` | None | Used to update the local store and to fill paper orders. `https://api.binance.com` returns HTTP 451 from some regions, so the app uses the market-data host. |
 | Binance websocket on `wss://data-stream.binance.vision` | `<symbol>@kline_<interval>` | None | Live chart updates. Falls back to REST polling. |
 | User CSV or zip | OHLC rows you already have | None | Import stays on disk in `data/`. |
+| [Alpaca Basic](https://docs.alpaca.markets/docs/about-market-data-api) | SIP stock and ETF bars | Key and secret, server only | `feed=sip`. Historical `end` is at least 15 minutes old. IEX-only volume is not used. Bars are stored in `data/`. |
 
 ### Planned later, not implemented
 
-- **Stocks:** Alpaca Basic. SIP history. Requests should end at least 15 minutes old.
 - **NQ and CME futures:** Massive Futures Basic. Two years of history. Roll contracts in the app.
 - Do not use Yahoo, Stooq, Coinbase, or Kraken as sources.
 

@@ -1,4 +1,4 @@
-import type { Candle, Timeframe } from "../types";
+import type { Candle, SymbolInfo, Timeframe } from "../types";
 import type { PaperAccount } from "../paper";
 import type { BacktestResult } from "../backtest";
 
@@ -85,4 +85,12 @@ export async function runBacktest(symbol: string, timeframe: Timeframe): Promise
 
 export async function fetchConfig(): Promise<{ stocksReady: boolean; futuresReady: boolean }> {
   return readJson(await fetch("/api/config"));
+}
+
+export async function fetchStockSymbols(query = ""): Promise<SymbolInfo[]> {
+  const body = await readJson<{ stocksReady: boolean; symbols: SymbolInfo[]; error?: string }>(
+    await fetch(`/api/symbols?q=${encodeURIComponent(query)}`),
+  );
+  if (!body.stocksReady) return [];
+  return body.symbols ?? [];
 }
