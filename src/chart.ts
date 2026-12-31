@@ -284,6 +284,7 @@ export class ChartView {
     }
 
     if (typeof timeValue !== "number") return;
+    if (this.drawMode !== "trend" && this.drawMode !== "rect") return;
     if (!this.pendingTrend) {
       this.pendingTrend = { time: timeValue, price };
       this.trendPrimitive.setDrawings(this.drawings, this.pendingTrend);
@@ -294,7 +295,7 @@ export class ChartView {
       ...this.drawings,
       {
         id: newDrawingId(),
-        type: "trend",
+        type: this.drawMode,
         t1: this.pendingTrend.time,
         p1: this.pendingTrend.price,
         t2: timeValue,

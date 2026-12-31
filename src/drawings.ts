@@ -22,7 +22,7 @@ function isDrawing(value: unknown): value is Drawing {
   if (item.type === "hline") {
     return typeof item.id === "string" && Number.isFinite(item.price);
   }
-  if (item.type === "trend") {
+  if (item.type === "trend" || item.type === "rect") {
     return (
       typeof item.id === "string" &&
       Number.isFinite(item.t1) &&
