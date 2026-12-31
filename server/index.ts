@@ -2,9 +2,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve } from "node:path";
 import { runSmaCrossBacktest } from "../src/backtest";
-import { isSafeSymbol, parseKlineCsv } from "../src/klines";
+import { parseKlineCsv } from "../src/klines";
 import { applyMarketOrder, emptyAccount } from "../src/paper";
-import { TIMEFRAMES, type Timeframe } from "../src/types";
+import { isCryptoSymbol, isSafeSymbol, isStockSymbol } from "../src/symbols";
+import { TIMEFRAMES, type SymbolInfo, type Timeframe } from "../src/types";
+import { fetchSipBars, fetchStockAssets, requireAlpacaKeys, searchStockAssets } from "./alpaca";
 import { keyStatus, loadSecrets } from "./env";
 import { PaperStore } from "./paper-store";
 import { BarStore } from "./store";
@@ -25,6 +27,22 @@ const serveStatic = process.argv.includes("--static");
 const secrets = loadSecrets(ROOT);
 const bars = new BarStore(DATA_DIR);
 const paper = new PaperStore(DATA_DIR);
+let stockAssets: SymbolInfo[] | null = null;
+
+async function stockSymbolList(): Promise<SymbolInfo[]> {
+  requireAlpacaKeys(secrets);
+  if (!stockAssets) stockAssets = await fetchStockAssets(secrets);
+  return stockAssets;
+}
+
+function lastLocalClose(symbol: string): number | null {
+  for (const timeframe of ["1h", "1d", "15m", "5m", "1m", "4h"] as Timeframe[]) {
+    const candles = bars.read(symbol, timeframe);
+    const close = candles[candles.length - 1]?.close;
+    if (close && close > 0) return close;
+  }
+  return null;
+}
 
 function send(res: ServerResponse, status: number, body: unknown, type = "application/json"): void {
   const payload = type === "application/json" ? JSON.stringify(body) : String(body);
@@ -60,7 +78,7 @@ function parseTimeframe(value: string | null): Timeframe {
 
 function parseSymbol(value: string | null): string {
   const symbol = (value || "").trim().toUpperCase();
-  if (!isSafeSymbol(symbol)) throw new Error("Symbol must be a crypto pair such as BTCUSDT.");
+  if (!isSafeSymbol(symbol)) throw new Error("Symbol must be a crypto pair such as BTCUSDT or a stock ticker such as AAPL.");
   return symbol;
 }
 
@@ -74,9 +92,21 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     send(res, 200, {
       localhostOnly: true,
       ...keyStatus(secrets),
-      stocks: "Alpaca Basic, SIP history, end at least 15 minutes old. Not wired yet.",
+      stocks: keyStatus(secrets).stocksReady
+        ? "Alpaca Basic SIP history is available. Requests end at least 15 minutes ago."
+        : "Alpaca keys are missing. Put them in local .env.local.",
       futures: "Massive Futures Basic, 2 years, roll contracts in the app. Not wired yet.",
     });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/symbols") {
+    if (!keyStatus(secrets).stocksReady) {
+      send(res, 200, { stocksReady: false, symbols: [], error: "Alpaca keys are missing." });
+      return;
+    }
+    const symbols = searchStockAssets(await stockSymbolList(), url.searchParams.get("q") || "");
+    send(res, 200, { stocksReady: true, symbols });
     return;
   }
 
@@ -102,12 +132,29 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const symbol = parseSymbol(body.symbol ?? null);
     const timeframe = parseTimeframe(body.timeframe ?? null);
     const months = Math.min(Math.max(Number(body.months) || 3, 1), 24);
+    if (isStockSymbol(symbol)) {
+      const incoming = await fetchSipBars(secrets, symbol, timeframe, months);
+      if (!incoming.length) throw new Error(`Alpaca returned no SIP bars for ${symbol}.`);
+      const candles = bars.merge(symbol, timeframe, incoming);
+      send(res, 200, {
+        symbol,
+        timeframe,
+        source: "alpaca-sip",
+        files: 0,
+        bars: candles.length,
+        from: candles[0]?.time ?? null,
+        to: candles[candles.length - 1]?.time ?? null,
+      });
+      return;
+    }
+    if (!isCryptoSymbol(symbol)) throw new Error("Unsupported symbol.");
     const downloaded = await downloadVisionHistory(symbol, timeframe, months);
     const recent = await fetchRecentKlines(symbol, timeframe);
     const candles = bars.merge(symbol, timeframe, [...downloaded.candles, ...recent]);
     send(res, 200, {
       symbol,
       timeframe,
+      source: "binance",
       files: downloaded.files,
       bars: candles.length,
       from: candles[0]?.time ?? null,
@@ -123,6 +170,12 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     };
     const symbol = parseSymbol(body.symbol ?? null);
     const timeframe = parseTimeframe(body.timeframe ?? null);
+    if (isStockSymbol(symbol)) {
+      const incoming = await fetchSipBars(secrets, symbol, timeframe, 1);
+      const candles = bars.merge(symbol, timeframe, incoming);
+      send(res, 200, { symbol, timeframe, source: "alpaca-sip", bars: candles.length });
+      return;
+    }
     const recent = await fetchRecentKlines(symbol, timeframe);
     const candles = bars.merge(symbol, timeframe, recent);
     send(res, 200, { symbol, timeframe, bars: candles.length });
@@ -161,12 +214,18 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const symbol = parseSymbol(body.symbol ?? null);
     if (body.side !== "buy" && body.side !== "sell") throw new Error("Side must be buy or sell.");
     let price: number;
-    try {
-      price = await fetchLastPrice(symbol);
-    } catch {
-      const local = bars.read(symbol, "1h");
-      if (!local.length) throw new Error(`No fill price for ${symbol}. Download history or check the network.`);
-      price = local[local.length - 1].close;
+    if (isStockSymbol(symbol)) {
+      const local = lastLocalClose(symbol);
+      if (!local) throw new Error(`No local SIP bars for ${symbol}. Download history first.`);
+      price = local;
+    } else {
+      try {
+        price = await fetchLastPrice(symbol);
+      } catch {
+        const local = lastLocalClose(symbol);
+        if (!local) throw new Error(`No fill price for ${symbol}. Download history or check the network.`);
+        price = local;
+      }
     }
     const next = applyMarketOrder(paper.read(), {
       symbol,

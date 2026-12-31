@@ -4,6 +4,7 @@ dist
 *.local
 .vite
 .env
+.env.local
 /data/
 *.zip
 *.csv

@@ -8,7 +8,7 @@ OpenTradingView now runs as a localhost app. The browser loads the Vite UI, and 
 ┌──────────────────────┐     /api      ┌─────────────────────────┐
 │ Browser (Vite SPA)   │ ────────────► │ Localhost server        │
 │  chart, drawings,    │               │  127.0.0.1:8787         │
-│  paper blotter,      │               │  reads .env if present  │
+│  paper blotter,      │               │  reads .env/.env.local  │
 │  backtest results    │               └───────────┬─────────────┘
 └──────────┬───────────┘                           │
            │ live candles                          │ Vision zips, public klines
@@ -35,19 +35,20 @@ OpenTradingView now runs as a localhost app. The browser loads the Vite UI, and 
 | Chart | `lightweight-charts` 5.x (Apache-2.0) | Candles, volume, panes, drawings |
 | Server | Node `http` + `tsx` | Local downloads, disk store, paper fills, backtests |
 | History | Binance Vision spot zips + public kline updater | Keyless crypto history for personal local backtests |
-| Secrets | gitignored `.env`, server only | Future Alpaca and Massive keys never enter the bundle |
+| Secrets | gitignored `.env` and `.env.local`, server only | Alpaca keys never enter the bundle |
+| Stocks | Alpaca Basic SIP bars | Full-market history, with `end` at least 15 minutes old |
 | Persistence | `data/` on disk, plus `localStorage` for UI prefs | Bars and paper account stay on the machine |
 | Tests | Vitest | Indicators, kline mapping, CSV parse, paper fills, backtest |
 
 ## Data flow
 
 1. **Boot.** The UI loads crypto symbols from Binance, asks the server for local bars, and falls back to the public kline feed if the store is empty.
-2. **Download.** `POST /api/download` fetches completed monthly Vision files, daily files for the current month, then the latest public klines. Rows are merged into `data/bars/<SYMBOL>/<tf>.json`.
+2. **Download.** Crypto `POST /api/download` fetches Vision files, then public klines. Stock downloads call Alpaca `GET /v2/stocks/{symbol}/bars` with `feed=sip` and an `end` at least 15 minutes old. Both merge into `data/bars/<SYMBOL>/<tf>.json`.
 3. **Import.** `POST /api/import` accepts a user-owned CSV or zip and merges the same OHLC shape.
 4. **Chart.** Local bars win when they exist. Live websocket ticks still update the current candle.
-5. **Paper trading.** Market buy and sell fill at the public last price. Cash, position, and orders live in `data/paper.json`. This is not a broker.
+5. **Paper trading.** Crypto market orders fill at the public last price. Stock paper orders fill at the last local SIP bar close. Cash, position, and orders live in `data/paper.json`. This is not a broker.
 6. **Backtest.** `POST /api/backtest` runs an SMA 20/50 crossover on the local bars only. The cross is detected on the close. The fill is the next bar’s open. Equity is marked at each close.
-7. **Search.** Crypto symbols come from Binance `exchangeInfo`. NQ and stock rows are visible and disabled until keys exist. The server reports only whether keys are present, never the values.
+7. **Search.** Crypto symbols come from Binance `exchangeInfo`. With Alpaca keys, stock search uses the server asset list. Without keys, the stock row stays disabled and says the keys are missing. NQ stays disabled until a Massive key exists. The server reports only whether keys are present, never the values.
 8. **Drawings.** Horizontal lines are price lines. Trend lines and rectangles are a canvas primitive. Both stay in `localStorage`.
 
 Main modules:
@@ -55,7 +56,8 @@ Main modules:
 - `server/index.ts` — localhost API and optional static UI
 - `server/vision.ts` — Vision download and public kline update
 - `server/store.ts` — disk bar store
-- `server/env.ts` — server-only `.env` reader
+- `server/env.ts` — server-only `.env` and `.env.local` reader
+- `server/alpaca.ts` — SIP bar requests, 15-minute end clamp, asset search
 - `src/klines.ts` — CSV parse, timestamp units, merge
 - `src/paper.ts` — paper account rules
 - `src/backtest.ts` — SMA crossover backtest
@@ -64,11 +66,10 @@ Main modules:
 
 ## Data plan, not built yet
 
-- Stocks: Alpaca Basic, SIP history, end at least 15 minutes old.
 - NQ and CME futures: Massive Futures Basic, 2 years, roll contracts in the app.
 - Do not use Yahoo, Stooq, Coinbase, or Kraken.
 
-Keys for those sources, when created, belong in `.env` and are read only by the server.
+Alpaca keys belong in `.env.local` or `.env` and are read only by the server. Massive keys, later, use the same files.
 
 ## Shipped vs later
 
@@ -79,12 +80,14 @@ Keys for those sources, when created, belong in `.env` and are read only by the 
 - Binance Vision download, public kline update, CSV/zip import
 - Paper market orders and blotter
 - Small SMA backtest with trades and equity
-- Crypto search, with disabled placeholders for NQ and stocks
+- Crypto search
+- Alpaca SIP stock history, search, charting, paper fills, and backtests when keys are present
+- Disabled stock row when Alpaca keys are missing
+- Disabled NQ row until a Massive key exists
 - Horizontal line, trend line, rectangle
 
 **Later**
 
-- Alpaca stock history after keys exist
 - Massive futures history and contract rolls after keys exist
 - More strategies, fees, and slippage
 - Per-indicator settings and more drawing tools

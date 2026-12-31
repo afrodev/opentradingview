@@ -7,7 +7,7 @@ export interface ServerSecrets {
   massiveKey: string;
 }
 
-function parseEnvFile(text: string): Record<string, string> {
+export function parseEnvFile(text: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -27,18 +27,30 @@ function parseEnvFile(text: string): Record<string, string> {
   return out;
 }
 
+function readEnvFile(path: string): Record<string, string> {
+  try {
+    return parseEnvFile(readFileSync(path, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
 /** Keys stay on the server. The browser never receives their values. */
 export function loadSecrets(root = process.cwd()): ServerSecrets {
-  let fileValues: Record<string, string> = {};
-  try {
-    fileValues = parseEnvFile(readFileSync(resolve(root, ".env"), "utf8"));
-  } catch {
-    // .env is optional until stock and futures keys exist.
-  }
-  const read = (name: string) => process.env[name] || fileValues[name] || "";
+  const fileValues = {
+    ...readEnvFile(resolve(root, ".env")),
+    ...readEnvFile(resolve(root, ".env.local")),
+  };
+  const read = (...names: string[]) => {
+    for (const name of names) {
+      const value = process.env[name] || fileValues[name] || "";
+      if (value) return value;
+    }
+    return "";
+  };
   return {
-    alpacaKeyId: read("ALPACA_API_KEY_ID"),
-    alpacaSecret: read("ALPACA_API_SECRET_KEY"),
+    alpacaKeyId: read("ALPACA_API_KEY_ID", "APCA_API_KEY_ID"),
+    alpacaSecret: read("ALPACA_API_SECRET_KEY", "APCA_API_SECRET_KEY"),
     massiveKey: read("MASSIVE_API_KEY"),
   };
 }
